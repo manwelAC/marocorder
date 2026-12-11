@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+import struct
+from pathlib import Path
+
+from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap
+
+# Frame sizes of the official multi-resolution Windows icon (assets/macrocorder.ico)
+ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
 
 
 def _render_icon(size: int, draw_fn) -> QIcon:
@@ -172,3 +178,52 @@ def app_logo_pixmap(size: int = 28) -> QPixmap:
     p.drawEllipse(QRectF(size * 0.64, size * 0.22, size * 0.18, size * 0.18))
     p.end()
     return px
+
+
+def app_logo_image(size: int) -> QImage:
+    """The app logo as an exact `size` x `size` ARGB image (drawn at 2x, then downsampled)."""
+    img = app_logo_pixmap(size).toImage()
+    img = img.scaled(
+        size,
+        size,
+        Qt.AspectRatioMode.IgnoreAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+    img.setDevicePixelRatio(1.0)
+    return img.convertToFormat(QImage.Format.Format_ARGB32)
+
+
+def app_logo_png_bytes(size: int) -> bytes:
+    """PNG-encoded app logo at `size` x `size` pixels. Requires a QGuiApplication."""
+    buf = QBuffer()
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    if not app_logo_image(size).save(buf, "PNG"):
+        raise RuntimeError(f"Failed to encode {size}px logo as PNG")
+    data = bytes(buf.data())
+    buf.close()
+    return data
+
+
+def build_ico_bytes(frames: list[tuple[int, bytes]]) -> bytes:
+    """Pack (size, png_bytes) frames into a Windows .ico container (PNG-compressed entries)."""
+    header = struct.pack("<HHH", 0, 1, len(frames))  # reserved, type 1 = icon, count
+    offset = len(header) + 16 * len(frames)
+    entries = b""
+    images = b""
+    for size, png in frames:
+        dim = 0 if size >= 256 else size  # 0 means 256 in ICONDIRENTRY
+        entries += struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(png), offset)
+        images += png
+        offset += len(png)
+    return header + entries + images
+
+
+def write_app_icon_files(assets_dir: Path, sizes: tuple[int, ...] = ICO_SIZES) -> tuple[Path, Path]:
+    """Write assets_dir/macrocorder.ico (all `sizes`) and assets_dir/macrocorder.png (256 px)."""
+    assets_dir = Path(assets_dir)
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    ico_path = assets_dir / "macrocorder.ico"
+    png_path = assets_dir / "macrocorder.png"
+    ico_path.write_bytes(build_ico_bytes([(n, app_logo_png_bytes(n)) for n in sizes]))
+    png_path.write_bytes(app_logo_png_bytes(256))
+    return ico_path, png_path
