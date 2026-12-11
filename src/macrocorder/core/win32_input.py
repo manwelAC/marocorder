@@ -232,6 +232,8 @@ if IS_WINDOWS:
     _user32.PostMessageW.restype = wintypes.BOOL
     _user32.IsIconic.argtypes = (wintypes.HWND,)
     _user32.IsIconic.restype = wintypes.BOOL
+    _user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+    _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 
     # Per-thread DPI context APIs (Windows 10 1607+); absent on older Windows.
     _DPI_CONTEXT_FUNCS_AVAILABLE = all(
@@ -396,6 +398,19 @@ def is_window_minimized(hwnd: int | None) -> bool:
         return bool(_user32.IsIconic(wintypes.HWND(int(hwnd))))
     except Exception:
         return False
+
+
+def get_window_process_id(hwnd: int | None) -> int | None:
+    """Return the PID that owns `hwnd` (GetWindowThreadProcessId), or None."""
+    if not IS_WINDOWS or not hwnd:
+        return None
+    try:
+        pid = wintypes.DWORD(0)
+        if not _user32.GetWindowThreadProcessId(wintypes.HWND(int(hwnd)), ctypes.byref(pid)):
+            return None
+        return int(pid.value) or None
+    except Exception:
+        return None
 
 
 class _TargetDpiContext:
@@ -695,7 +710,12 @@ class Win32InputBackend:
     def _post(self, hwnd: int | None, msg: int, wparam: int, lparam: int) -> None:
         if not IS_WINDOWS or not hwnd:
             return
-        _user32.PostMessageW(wintypes.HWND(hwnd), msg, wparam, lparam)
+        # Coordinates in lParam were already converted into the target's DPI space
+        # (physical_to_target_screen_point + ScreenToClient under _TargetDpiContext). Post
+        # under that same context too, so the sending thread's awareness matches the
+        # target's and no further DPI virtualization can be applied to WM_MOUSE* points.
+        with _TargetDpiContext(self._target_hwnd or hwnd):
+            _user32.PostMessageW(wintypes.HWND(hwnd), msg, wparam, lparam)
 
     def _bg_mk_state(self) -> int:
         state = 0

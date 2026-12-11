@@ -8,8 +8,17 @@ import time
 from dataclasses import dataclass, replace
 from typing import Callable
 
-from macrocorder.core.models import EventType, LoopMode, MacroEvent, MacroRecording, PlaybackConfig
-from macrocorder.core.win32_input import InputBackend, Win32InputBackend
+from macrocorder.core.models import EventType, LoopMode, MacroEvent, MacroRecording, PlaybackConfig, PlaybackMode
+from macrocorder.core.win32_input import (
+    InputBackend,
+    Win32InputBackend,
+    is_window_minimized,
+    is_window_valid,
+)
+
+# Reasons reported via MacroPlayer.stop_reason when Ghost BG playback aborts on its own
+STOP_TARGET_CLOSED = "target_closed"
+STOP_TARGET_MINIMIZED = "target_minimized"
 
 
 # Press events that receive humanizer timing jitter; the matching release reuses the same shift
@@ -55,11 +64,18 @@ class MacroPlayer:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._playing = False
+        self._stop_reason: str | None = None
 
     @property
     def is_playing(self) -> bool:
         with self._lock:
             return self._playing
+
+    @property
+    def stop_reason(self) -> str | None:
+        """Why the last playback aborted by itself (STOP_TARGET_*), or None."""
+        with self._lock:
+            return self._stop_reason
 
     def play(self, recording: MacroRecording, config: PlaybackConfig | None = None) -> bool:
         if not recording.events:
@@ -69,6 +85,7 @@ class MacroPlayer:
             if self._playing:
                 return False
             self._playing = True
+            self._stop_reason = None
             self._stop_event.clear()
 
         cfg = config or PlaybackConfig()
@@ -120,6 +137,27 @@ class MacroPlayer:
             else:
                 # Fine-grained spin/yield for sub-millisecond accuracy on fast macros
                 time.sleep(min(0.001, remaining))
+
+    @staticmethod
+    def _ghost_target_problem(config: PlaybackConfig) -> str | None:
+        """Ghost BG only: STOP_TARGET_* when the target window is gone or minimized."""
+        if config.playback_mode != PlaybackMode.BACKGROUND or not config.target_hwnd:
+            return None
+        if not is_window_valid(config.target_hwnd):
+            return STOP_TARGET_CLOSED
+        if is_window_minimized(config.target_hwnd):
+            return STOP_TARGET_MINIMIZED
+        return None
+
+    def _abort_if_target_lost(self, config: PlaybackConfig) -> bool:
+        """Record the stop reason and return True when Ghost BG playback must stop."""
+        problem = self._ghost_target_problem(config)
+        if problem is None:
+            return False
+        with self._lock:
+            self._stop_reason = problem
+        self._stop_event.set()
+        return True
 
     def _jitter_offset(self, pos_px: int) -> tuple[int, int]:
         return (self._rng.randint(-pos_px, pos_px), self._rng.randint(-pos_px, pos_px))
@@ -219,6 +257,11 @@ class MacroPlayer:
                     if wait_sec > 0.0:
                         if not self._interruptible_sleep(wait_sec):
                             return
+
+                    # Ghost BG: closing or minimizing the target mid-run stops playback
+                    # (held input is released in the finally block below).
+                    if self._abort_if_target_lost(config):
+                        return
 
                     self._backend.dispatch(self._humanize_position(ev, jitter_pos_px, active_offsets))
 

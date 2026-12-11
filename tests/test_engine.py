@@ -19,6 +19,7 @@ from macrocorder.core.models import (
     PlaybackMode,
     targets_to_recording,
 )
+from macrocorder.core import player as player_mod
 from macrocorder.core.player import MacroPlayer, PlaybackProgress
 from macrocorder.core.settings import AppSettings, SettingsStore
 from macrocorder.core.storage import MacroStorage
@@ -478,7 +479,9 @@ class ConfigurableFakeBackend(FakeInputBackend):
         self.configured.append((mode, target_hwnd))
 
 
-def test_player_configures_backend_playback_mode() -> None:
+def test_player_configures_backend_playback_mode(monkeypatch) -> None:
+    monkeypatch.setattr(player_mod, "is_window_valid", lambda _h: True)
+    monkeypatch.setattr(player_mod, "is_window_minimized", lambda _h: False)
     backend = ConfigurableFakeBackend()
     done = threading.Event()
     player = MacroPlayer(backend=backend, on_finished=lambda _ok: done.set())
@@ -486,6 +489,77 @@ def test_player_configures_backend_playback_mode() -> None:
     assert player.play(_sample_recording(), cfg)
     assert done.wait(timeout=3.0)
     assert backend.configured == [(PlaybackMode.BACKGROUND, 0xBEEF)]
+    assert len(backend.dispatched) == 5
+    assert player.stop_reason is None
+
+
+def _run_ghost_until_target_lost(monkeypatch, *, closed: bool) -> tuple[MacroPlayer, FakeInputBackend, list[bool]]:
+    """Ghost BG playback whose target disappears (closed) or minimizes after the 2nd event."""
+    backend = FakeInputBackend()
+    checks = {"n": 0}
+
+    def target_ok() -> bool:
+        checks["n"] += 1
+        return checks["n"] <= 2
+
+    if closed:
+        monkeypatch.setattr(player_mod, "is_window_valid", lambda _h: target_ok())
+        monkeypatch.setattr(player_mod, "is_window_minimized", lambda _h: False)
+    else:
+        monkeypatch.setattr(player_mod, "is_window_valid", lambda _h: True)
+        monkeypatch.setattr(player_mod, "is_window_minimized", lambda _h: not target_ok())
+
+    done = threading.Event()
+    finished: list[bool] = []
+    states: list[bool] = []
+    player = MacroPlayer(
+        backend=backend,
+        on_state_change=states.append,
+        on_finished=lambda ok: (finished.append(ok), done.set()),
+    )
+    cfg = PlaybackConfig(
+        speed=4.0,
+        loop_mode=LoopMode.INFINITE,
+        playback_mode=PlaybackMode.BACKGROUND,
+        target_hwnd=0xBEEF,
+    )
+    assert player.play(_sample_recording(), cfg)
+    assert done.wait(timeout=3.0)
+    assert states == [True, False]
+    return player, backend, finished
+
+
+def test_ghost_bg_stops_when_target_closed_mid_run(monkeypatch) -> None:
+    player, backend, finished = _run_ghost_until_target_lost(monkeypatch, closed=True)
+    assert finished == [False]
+    assert player.stop_reason == player_mod.STOP_TARGET_CLOSED
+    assert not player.is_playing
+    # Two events went out, then the check failed before the 3rd (a held MOUSE_DOWN is released)
+    assert [ev.event_type for _t, ev in backend.dispatched] == [EventType.MOUSE_MOVE, EventType.MOUSE_DOWN]
+    assert backend.released_count == 1
+
+
+def test_ghost_bg_stops_when_target_minimized_mid_run(monkeypatch) -> None:
+    player, backend, finished = _run_ghost_until_target_lost(monkeypatch, closed=False)
+    assert finished == [False]
+    assert player.stop_reason == player_mod.STOP_TARGET_MINIMIZED
+    assert len(backend.dispatched) == 2
+    assert backend.released_count == 1
+
+
+def test_target_checks_only_apply_to_ghost_bg(monkeypatch) -> None:
+    monkeypatch.setattr(player_mod, "is_window_valid", lambda _h: False)
+    monkeypatch.setattr(player_mod, "is_window_minimized", lambda _h: True)
+    backend = FakeInputBackend()
+    done = threading.Event()
+    finished: list[bool] = []
+    player = MacroPlayer(backend=backend, on_finished=lambda ok: (finished.append(ok), done.set()))
+    cfg = PlaybackConfig(speed=4.0, playback_mode=PlaybackMode.SNAP_BACK, target_hwnd=0xBEEF)
+    assert player.play(_sample_recording(), cfg)
+    assert done.wait(timeout=3.0)
+    assert finished == [True]
+    assert len(backend.dispatched) == 5
+    assert player.stop_reason is None
 
 
 def test_make_lparam_packs_client_coords() -> None:

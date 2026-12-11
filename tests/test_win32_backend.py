@@ -321,6 +321,45 @@ def test_resolve_child_without_dpi_apis_is_plain_conversion(monkeypatch) -> None
     assert w.physical_to_target_screen_point(TARGET, 600, 300) == (600, 300)
 
 
+class FakeDpiPostUser32(FakeDpiUser32):
+    def __init__(self) -> None:
+        super().__init__()
+        self.posts: list[tuple] = []
+
+    def PostMessageW(self, hwnd, msg, wparam, lparam):
+        self.posts.append((self.thread_ctx, _int_handle(hwnd), msg, wparam, lparam))
+        return 1
+
+
+def test_background_post_runs_under_target_dpi_context(monkeypatch) -> None:
+    fu = FakeDpiPostUser32()
+    monkeypatch.setattr(w, "_user32", fu)
+    monkeypatch.setattr(w, "_DPI_CONTEXT_FUNCS_AVAILABLE", True)
+    monkeypatch.setattr(w, "_PHYS_TO_LOGICAL_AVAILABLE", True)
+
+    b = w.Win32InputBackend(PlaybackMode.BACKGROUND, TARGET)
+    b.dispatch(_ev(EventType.MOUSE_DOWN, x=600, y=300, button="left"))
+    # Converted exactly once: physical (600, 300) -> logical (400, 200) -> client (300, 150)
+    lp = w.make_lparam(300, 150)
+    assert fu.posts == [
+        (FakeDpiUser32.TARGET_CTX, TARGET, w.WM_MOUSEMOVE, 0, lp),
+        (FakeDpiUser32.TARGET_CTX, TARGET, w.WM_LBUTTONDOWN, w.MK_LBUTTON, lp),
+    ]
+    assert fu.thread_ctx == FakeDpiUser32.PREV_CTX  # restored after every post
+
+
+def test_get_window_process_id(monkeypatch) -> None:
+    class FakePid:
+        def GetWindowThreadProcessId(self, hwnd, ref):
+            ref._obj.value = 4242 if _int_handle(hwnd) == TARGET else 0
+            return 77 if _int_handle(hwnd) == TARGET else 0
+
+    monkeypatch.setattr(w, "_user32", FakePid())
+    assert w.get_window_process_id(TARGET) == 4242
+    assert w.get_window_process_id(CHILD) is None
+    assert w.get_window_process_id(0) is None
+
+
 def test_ctypes_byref_obj_available() -> None:
     # The fakes rely on CArgObject._obj to write through byref() pointers.
     pt = w.wintypes.POINT(1, 2)

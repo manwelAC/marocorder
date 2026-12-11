@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QPoint, QRectF, Qt, QTimer, Signal
@@ -30,11 +31,21 @@ from macrocorder.core.models import (
     RecordConfig,
     targets_to_recording,
 )
-from macrocorder.core.player import MacroPlayer, PlaybackProgress
+from macrocorder.core.player import (
+    STOP_TARGET_CLOSED,
+    STOP_TARGET_MINIMIZED,
+    MacroPlayer,
+    PlaybackProgress,
+)
 from macrocorder.core.recorder import MacroRecorder
 from macrocorder.core.settings import AppSettings, SettingsStore
 from macrocorder.core.storage import MacroStorage
-from macrocorder.core.win32_input import get_window_title, is_window_minimized, is_window_valid
+from macrocorder.core.win32_input import (
+    get_window_process_id,
+    get_window_title,
+    is_window_minimized,
+    is_window_valid,
+)
 from macrocorder.ui import icons
 from macrocorder.ui.floating_hud import FloatingHUD
 from macrocorder.ui.settings_panel import SettingsPanel
@@ -98,6 +109,7 @@ class EngineSignals(QObject):
     play_state_changed = Signal(bool)
     play_progress = Signal(object)
     play_finished = Signal(bool)
+    play_target_lost = Signal(str)  # STOP_TARGET_* reason when Ghost BG aborts by itself
     hotkey_toggle_record = Signal()
     hotkey_toggle_play = Signal()
     hotkey_emergency_stop = Signal()
@@ -172,7 +184,7 @@ class MacrocorderWindow(QWidget):
         self._player = MacroPlayer(
             on_progress=lambda prog: self._signals.play_progress.emit(prog),
             on_state_change=lambda active: self._signals.play_state_changed.emit(active),
-            on_finished=lambda ok: self._signals.play_finished.emit(ok),
+            on_finished=self._bg_on_play_finished,
         )
 
         self._hotkeys: GlobalHotkeyManager | None = None
@@ -192,6 +204,7 @@ class MacrocorderWindow(QWidget):
         self._signals.play_state_changed.connect(self._ui_on_play_state)
         self._signals.play_progress.connect(self._ui_on_play_progress)
         self._signals.play_finished.connect(self._ui_on_play_finished)
+        self._signals.play_target_lost.connect(self._ui_on_play_target_lost)
         self._signals.hotkey_toggle_record.connect(self.toggle_record)
         self._signals.hotkey_toggle_play.connect(self.toggle_play)
         self._signals.hotkey_emergency_stop.connect(self._on_emergency_stop)
@@ -599,7 +612,7 @@ class MacrocorderWindow(QWidget):
         jitter_title = QLabel("Humanizer Jitter")
         jitter_title.setObjectName("RowTitle")
         self.jitter_ms_spin = QSpinBox()
-        self.jitter_ms_spin.setRange(1, 1000)
+        self.jitter_ms_spin.setRange(0, 1000)
         self.jitter_ms_spin.setValue(25)
         self.jitter_ms_spin.setPrefix("+")
         self.jitter_ms_spin.setSuffix(" ms")
@@ -610,7 +623,7 @@ class MacrocorderWindow(QWidget):
         )
         self.jitter_ms_spin.valueChanged.connect(self._on_jitter_value_changed)
         self.jitter_px_spin = QSpinBox()
-        self.jitter_px_spin.setRange(1, 50)
+        self.jitter_px_spin.setRange(0, 50)
         self.jitter_px_spin.setValue(3)
         self.jitter_px_spin.setPrefix("±")
         self.jitter_px_spin.setSuffix(" px")
@@ -748,10 +761,10 @@ class MacrocorderWindow(QWidget):
         self.mode_segment.setCurrentIndex(PLAYBACK_MODES.index(self._playback_mode), animate=False, emit_signal=False)
         self._sync_playback_mode_ui()
         self.jitter_ms_spin.blockSignals(True)
-        self.jitter_ms_spin.setValue(max(1, s.jitter_time_ms))
+        self.jitter_ms_spin.setValue(s.jitter_time_ms)
         self.jitter_ms_spin.blockSignals(False)
         self.jitter_px_spin.blockSignals(True)
-        self.jitter_px_spin.setValue(max(1, s.jitter_pos_px))
+        self.jitter_px_spin.setValue(s.jitter_pos_px)
         self.jitter_px_spin.blockSignals(False)
         self.sw_jitter.setChecked(s.jitter_enabled, animate=False)
         self._sync_jitter_ui()
@@ -878,13 +891,19 @@ class MacrocorderWindow(QWidget):
             handles.add(int(self._hud.winId()))
         return handles
 
+    def _is_own_window(self, hwnd: int) -> bool:
+        """True for any window owned by this Macrocorder process (main window, HUD, overlays...)."""
+        if hwnd in self._own_window_handles():
+            return True
+        return get_window_process_id(hwnd) == os.getpid()
+
     def _start_window_pick(self) -> None:
         if self._window_picker is not None and self._window_picker.isVisible():
             self._window_picker.cancel()
             return
         if self._window_picker is None:
             self._window_picker = WindowPickerOverlay(
-                self._theme, is_own_window=lambda hwnd: hwnd in self._own_window_handles()
+                self._theme, is_own_window=self._is_own_window
             )
             self._window_picker.picked.connect(self._on_window_picked)
             self._window_picker.cancelled.connect(lambda: self._show_toast("Window pick cancelled"))
@@ -1055,6 +1074,22 @@ class MacrocorderWindow(QWidget):
         self.timeline_panel.highlight_event_index(prog.event_index)
         if 0 <= prog.event_index < len(self._event_to_target_idx):
             self._target_overlay.highlight_active_target(self._event_to_target_idx[prog.event_index])
+
+    def _bg_on_play_finished(self, completed_normally: bool) -> None:
+        """Playback thread: forward the finish (and any Ghost BG abort reason) to the UI thread."""
+        self._signals.play_finished.emit(completed_normally)
+        reason = self._player.stop_reason
+        if reason is not None:
+            self._signals.play_target_lost.emit(reason)
+
+    def _ui_on_play_target_lost(self, reason: str) -> None:
+        if reason == STOP_TARGET_CLOSED:
+            self._target_hwnd = None
+            self._target_title = ""
+            self._update_target_window_label()
+            self._show_toast("Ghost BG stopped: target window was closed — pick it again")
+        elif reason == STOP_TARGET_MINIMIZED:
+            self._show_toast("Ghost BG stopped: target window was minimized")
 
     def _ui_on_play_finished(self, completed_normally: bool) -> None:
         if completed_normally:
