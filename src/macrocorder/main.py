@@ -5,7 +5,6 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
 from macrocorder.core.win32_input import enable_per_monitor_dpi_awareness
@@ -22,15 +21,33 @@ def _resolve_macros_dir() -> Path:
     return project_root / "macros"
 
 
+APP_USER_MODEL_ID = "Macrocorder.App.1"
+
+
+def _set_app_user_model_id() -> None:
+    """Give the process its own taskbar identity so Windows shows Macrocorder's icon, not python's."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+    except Exception:
+        pass
+
+
 def run() -> int:
     enable_per_monitor_dpi_awareness()
+    _set_app_user_model_id()  # must happen before any window exists
 
     app = QApplication(sys.argv)
     app.setApplicationName("Macrocorder")
     app.setOrganizationName("Macrocorder")
-    app.setWindowIcon(QIcon(icons.app_logo_pixmap(64)))
+    app_icon = icons.app_logo_icon()
+    app.setWindowIcon(app_icon)
 
     window = MacrocorderWindow(macros_dir=_resolve_macros_dir())
+    window.setWindowIcon(app_icon)
     window.show()
     return app.exec()
 

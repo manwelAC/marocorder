@@ -193,6 +193,14 @@ def app_logo_image(size: int) -> QImage:
     return img.convertToFormat(QImage.Format.Format_ARGB32)
 
 
+def app_logo_icon() -> QIcon:
+    """Multi-size QIcon of the app logo (title bar, taskbar, Alt+Tab). Requires a QGuiApplication."""
+    icon = QIcon()
+    for n in ICO_SIZES:
+        icon.addPixmap(QPixmap.fromImage(app_logo_image(n)))
+    return icon
+
+
 def app_logo_png_bytes(size: int) -> bytes:
     """PNG-encoded app logo at `size` x `size` pixels. Requires a QGuiApplication."""
     buf = QBuffer()
