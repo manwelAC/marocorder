@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "macrocorder"
+version = "1.0.0"
+description = "iOS-inspired Discord-themed Windows macro recorder and auto-clicker"
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6>=6.8.0",
+    "pynput>=1.7.7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pyinstaller>=6.10.0",
+]
+
+[project.scripts]
+macrocorder = "macrocorder.main:run"
+
+[tool.setuptools.packages.find]
+where = ["src"]

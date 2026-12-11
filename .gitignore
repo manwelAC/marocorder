@@ -1,0 +1,26 @@
+# Virtual environment
+.venv/
+venv/
+
+# Python cache
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Build output (PyInstaller)
+build/
+dist/
+*.spec
+
+# Personal recorded macros (may contain typed text like passwords)
+macros/*.json
+
+# Secrets
+.env
+*.key
+
+# OS / editor junk
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/

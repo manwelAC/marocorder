@@ -1,0 +1,50 @@
+# Macrocorder
+
+An **iOS-styled, Discord-themed** Windows desktop macro recorder and auto-clicker built with **Python**, **PySide6 (Qt 6)**, **pynput**, and native **Windows Win32 `SendInput`** APIs.
+
+## Features
+
+- **Record & Replay Flow**:
+  - Click **Record** (or press `F6`) → captures smooth 60Hz mouse movement, left/right/middle/extra mouse clicks, scroll wheel, and keyboard taps with exact Windows virtual-key codes.
+  - Click **Stop** (or press `F6` / `Esc`) → normalizes timestamps and populates the live Action Timeline.
+  - Click **Play** (or press `F7`) → executes your recorded macro via native Win32 `SendInput` with Per-Monitor V2 DPI awareness (no coordinate drift on 125%/150% Windows scaling).
+- **Speed Control**: Quick iOS presets (`0.5×`, `1×`, `1.5×`, `2×`, `4×`) plus a fine-tuning slider from `0.2×` up to `10.0×`.
+- **Looping**: Choose **Once**, **Repeat (N times)**, or **∞ Infinite**, with configurable millisecond delay between loops.
+- **Auto-Clicker Mode**: One-click **Strip Moves** removes intermediate cursor-move events so clicks/keys fire rapidly at exact target coordinates.
+- **iOS × Discord Desktop UI**:
+  - Frameless rounded iOS window with traffic-light window dots (Close, Minimize, Always-on-Top Pin).
+  - Live **Discord Theme Switcher**: **Ash** (Classic Dark), **Onyx** (AMOLED), **Twilight** (Blurple), and **Light**.
+  - Animated iOS toggle switches, sliding segmented controls, and a collapsible **Dynamic Island floating mini-HUD** while recording or playing.
+- **Macro Library**: Save, load, and delete `.json` macros in the `macros/` folder.
+- **Safety**: Global `Esc` emergency kill switch immediately halts playback and releases any held mouse buttons or keyboard keys.
+
+## Global Hotkeys
+
+| Hotkey | Action |
+| --- | --- |
+| `F6` | Start / Stop Recording |
+| `F7` | Start / Stop Playback |
+| `Esc` | Emergency Kill Switch (Stop immediately) |
+
+## Quick Start
+
+Double-click **`launch.bat`**, or run via PowerShell:
+
+```powershell
+.\run.ps1
+```
+
+## Build Standalone Windows `.exe`
+
+```powershell
+.\build_exe.ps1
+```
+
+Outputs `dist\Macrocorder.exe`.
+
+## Run Tests
+
+```powershell
+$env:PYTHONPATH = "src"
+.\.venv\Scripts\pytest.exe -v
+```
