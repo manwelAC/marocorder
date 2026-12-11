@@ -7,7 +7,7 @@ import sys
 from ctypes import wintypes
 from typing import Protocol
 
-from macrocorder.core.models import EventType, MacroEvent
+from macrocorder.core.models import EventType, MacroEvent, PlaybackMode
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -52,6 +52,47 @@ SM_CXVIRTUALSCREEN = 78
 SM_CYVIRTUALSCREEN = 79
 
 MAPVK_VK_TO_VSC = 0
+
+# Window messages used by the background (PostMessageW) dispatch mode
+WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
+WM_CHAR = 0x0102
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+WM_RBUTTONDOWN = 0x0204
+WM_RBUTTONUP = 0x0205
+WM_MBUTTONDOWN = 0x0207
+WM_MBUTTONUP = 0x0208
+WM_MOUSEWHEEL = 0x020A
+WM_XBUTTONDOWN = 0x020B
+WM_XBUTTONUP = 0x020C
+WM_MOUSEHWHEEL = 0x020E
+
+MK_LBUTTON = 0x0001
+MK_RBUTTON = 0x0002
+MK_MBUTTON = 0x0010
+MK_XBUTTON1 = 0x0020
+MK_XBUTTON2 = 0x0040
+
+GA_ROOT = 2
+CWP_SKIPINVISIBLE = 0x0001
+CWP_SKIPDISABLED = 0x0002
+CWP_SKIPTRANSPARENT = 0x0004
+
+# button -> (down message, up message, MK_* state flag, XBUTTON id for wParam high word)
+_BUTTON_MESSAGES: dict[str, tuple[int, int, int, int]] = {
+    "left": (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON, 0),
+    "right": (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON, 0),
+    "middle": (WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON, 0),
+    "x1": (WM_XBUTTONDOWN, WM_XBUTTONUP, MK_XBUTTON1, XBUTTON1),
+    "x2": (WM_XBUTTONDOWN, WM_XBUTTONUP, MK_XBUTTON2, XBUTTON2),
+}
+
+
+def make_lparam(lo: int, hi: int) -> int:
+    """Pack two 16-bit values into a mouse-message lParam: ((hi & 0xFFFF) << 16) | (lo & 0xFFFF)."""
+    return ((int(hi) & 0xFFFF) << 16) | (int(lo) & 0xFFFF)
 
 # Virtual-key codes that require KEYEVENTF_EXTENDEDKEY on Windows
 EXTENDED_VKS = {
@@ -166,6 +207,24 @@ if IS_WINDOWS:
     _user32.MapVirtualKeyW.restype = wintypes.UINT
     _user32.SetCursorPos.argtypes = (ctypes.c_int, ctypes.c_int)
     _user32.SetCursorPos.restype = wintypes.BOOL
+    _user32.GetCursorPos.argtypes = (ctypes.POINTER(wintypes.POINT),)
+    _user32.GetCursorPos.restype = wintypes.BOOL
+    _user32.WindowFromPoint.argtypes = (wintypes.POINT,)
+    _user32.WindowFromPoint.restype = wintypes.HWND
+    _user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+    _user32.GetAncestor.restype = wintypes.HWND
+    _user32.GetWindowTextLengthW.argtypes = (wintypes.HWND,)
+    _user32.GetWindowTextLengthW.restype = ctypes.c_int
+    _user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+    _user32.GetWindowTextW.restype = ctypes.c_int
+    _user32.IsWindow.argtypes = (wintypes.HWND,)
+    _user32.IsWindow.restype = wintypes.BOOL
+    _user32.ScreenToClient.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
+    _user32.ScreenToClient.restype = wintypes.BOOL
+    _user32.ChildWindowFromPointEx.argtypes = (wintypes.HWND, wintypes.POINT, wintypes.UINT)
+    _user32.ChildWindowFromPointEx.restype = wintypes.HWND
+    _user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+    _user32.PostMessageW.restype = wintypes.BOOL
 
 
 def enable_per_monitor_dpi_awareness() -> None:
@@ -256,12 +315,115 @@ def get_window_center_physical(hwnd: int) -> tuple[int, int] | None:
     return None
 
 
-class Win32InputBackend:
-    """Low-level Windows SendInput backend with stuck-key safety tracking."""
+def get_cursor_pos() -> tuple[int, int]:
+    """Return the current physical cursor position (GetCursorPos)."""
+    if not IS_WINDOWS:
+        return (0, 0)
+    pt = wintypes.POINT()
+    if _user32.GetCursorPos(ctypes.byref(pt)):
+        return (int(pt.x), int(pt.y))
+    return (0, 0)
 
-    def __init__(self) -> None:
+
+def get_window_title(hwnd: int) -> str:
+    """Return a window's caption text (GetWindowTextW), or an empty string."""
+    if not IS_WINDOWS or not hwnd:
+        return ""
+    try:
+        length = max(0, int(_user32.GetWindowTextLengthW(wintypes.HWND(hwnd))))
+        buf = ctypes.create_unicode_buffer(length + 1)
+        _user32.GetWindowTextW(wintypes.HWND(hwnd), buf, length + 1)
+        return buf.value
+    except Exception:
+        return ""
+
+
+def get_window_at_point(x: int, y: int) -> tuple[int, str] | None:
+    """Return (top-level HWND, title) of the window under physical screen point (x, y)."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        hwnd = _user32.WindowFromPoint(wintypes.POINT(int(x), int(y)))
+        if not hwnd:
+            return None
+        root = _user32.GetAncestor(hwnd, GA_ROOT) or hwnd
+        root_int = int(root)
+        return (root_int, get_window_title(root_int))
+    except Exception:
+        return None
+
+
+def is_window_valid(hwnd: int | None) -> bool:
+    """True when `hwnd` still names an existing window (IsWindow)."""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    try:
+        return bool(_user32.IsWindow(wintypes.HWND(int(hwnd))))
+    except Exception:
+        return False
+
+
+def resolve_child_at_point(target_hwnd: int, x: int, y: int) -> tuple[int, int, int]:
+    """Find the deepest visible child control of `target_hwnd` under screen point (x, y).
+
+    Returns (hwnd, client_x, client_y), client coordinates being relative to that hwnd.
+    Falls back to `target_hwnd` itself when no child control covers the point.
+    """
+    hwnd = int(target_hwnd)
+    if not IS_WINDOWS:
+        return (hwnd, int(x), int(y))
+    flags = CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT
+    for _ in range(32):  # guard against pathological window hierarchies
+        pt = wintypes.POINT(int(x), int(y))
+        if not _user32.ScreenToClient(wintypes.HWND(hwnd), ctypes.byref(pt)):
+            break
+        child = _user32.ChildWindowFromPointEx(wintypes.HWND(hwnd), pt, flags)
+        child_int = int(child) if child else 0
+        if not child_int or child_int == hwnd:
+            break
+        hwnd = child_int
+    pt = wintypes.POINT(int(x), int(y))
+    if not _user32.ScreenToClient(wintypes.HWND(hwnd), ctypes.byref(pt)):
+        return (int(target_hwnd), int(x), int(y))
+    return (hwnd, int(pt.x), int(pt.y))
+
+
+class Win32InputBackend:
+    """Low-level Windows input backend with stuck-key safety tracking.
+
+    Dispatch modes (see PlaybackMode):
+      * STANDARD   - SendInput; the real cursor follows the macro.
+      * SNAP_BACK  - SendInput clicks, but the user's cursor is snapshotted on button
+                     down and restored right after button up. Pure moves are skipped.
+      * BACKGROUND - PostMessageW straight to `target_hwnd` (or the child control under
+                     the point); the real cursor and foreground window are untouched.
+    """
+
+    def __init__(self, mode: PlaybackMode = PlaybackMode.STANDARD, target_hwnd: int | None = None) -> None:
         self._held_buttons: set[str] = set()
         self._held_vks: set[int] = set()
+        self._mode = PlaybackMode.STANDARD
+        self._target_hwnd: int | None = None
+        self._snap_saved_pos: tuple[int, int] | None = None
+        self._bg_last_hwnd: int | None = None
+        self._bg_last_client: tuple[int, int] = (0, 0)
+        self.configure(mode, target_hwnd)
+
+    @property
+    def mode(self) -> PlaybackMode:
+        return self._mode
+
+    @property
+    def target_hwnd(self) -> int | None:
+        return self._target_hwnd
+
+    def configure(self, mode: PlaybackMode, target_hwnd: int | None = None) -> None:
+        """Select the dispatch mode (and background target window) for the next playback."""
+        self._mode = PlaybackMode(mode)
+        self._target_hwnd = int(target_hwnd) if target_hwnd else None
+        self._snap_saved_pos = None
+        self._bg_last_hwnd = None
+        self._bg_last_client = (0, 0)
 
     def _send(self, *inputs: INPUT) -> None:
         if not IS_WINDOWS or not inputs:
@@ -391,7 +553,158 @@ class Win32InputBackend:
             inp.ki = KEYBDINPUT(wVk=0, wScan=ord(event.char), dwFlags=flags, time=0, dwExtraInfo=0)
             self._send(inp)
 
+    # --- Snap-Back helpers ---------------------------------------------------
+    def _restore_snap_cursor(self) -> None:
+        saved = self._snap_saved_pos
+        self._snap_saved_pos = None
+        if saved is not None and IS_WINDOWS:
+            _user32.SetCursorPos(int(saved[0]), int(saved[1]))
+
+    def _dispatch_snap_back(self, event: MacroEvent) -> None:
+        has_pos = event.x is not None and event.y is not None
+        match event.event_type:
+            case EventType.MOUSE_MOVE:
+                return  # never drag the user's cursor around between clicks
+            case EventType.MOUSE_DOWN:
+                if self._snap_saved_pos is None:
+                    self._snap_saved_pos = get_cursor_pos()
+                if has_pos:
+                    self._move_cursor_abs(event.x, event.y)
+                self._mouse_button(event.button or "left", down=True)
+            case EventType.MOUSE_UP:
+                if has_pos:
+                    self._move_cursor_abs(event.x, event.y)
+                self._mouse_button(event.button or "left", down=False)
+                if not self._held_buttons:
+                    self._restore_snap_cursor()
+            case EventType.MOUSE_SCROLL:
+                if has_pos and not self._held_buttons:
+                    self._snap_saved_pos = get_cursor_pos()
+                    self._move_cursor_abs(event.x, event.y)
+                    self._mouse_scroll(event.dx, event.dy)
+                    self._restore_snap_cursor()
+                else:
+                    if has_pos:
+                        self._move_cursor_abs(event.x, event.y)
+                    self._mouse_scroll(event.dx, event.dy)
+            case EventType.KEY_DOWN:
+                self._send_key(event, down=True)
+            case EventType.KEY_UP:
+                self._send_key(event, down=False)
+
+    # --- Background (PostMessageW) helpers ----------------------------------
+    def _post(self, hwnd: int | None, msg: int, wparam: int, lparam: int) -> None:
+        if not IS_WINDOWS or not hwnd:
+            return
+        _user32.PostMessageW(wintypes.HWND(hwnd), msg, wparam, lparam)
+
+    def _bg_mk_state(self) -> int:
+        state = 0
+        for btn in self._held_buttons:
+            info = _BUTTON_MESSAGES.get(btn)
+            if info is not None:
+                state |= info[2]
+        return state
+
+    def _bg_locate(self, event: MacroEvent) -> tuple[int, int, int] | None:
+        """Resolve (hwnd, client_x, client_y) for an event inside the target window."""
+        if not self._target_hwnd:
+            return None
+        if event.x is None or event.y is None:
+            if self._bg_last_hwnd is None:
+                return (self._target_hwnd, 0, 0)
+            return (self._bg_last_hwnd, *self._bg_last_client)
+        hwnd, cx, cy = resolve_child_at_point(self._target_hwnd, event.x, event.y)
+        self._bg_last_hwnd = hwnd
+        self._bg_last_client = (cx, cy)
+        return (hwnd, cx, cy)
+
+    def _bg_button(self, event: MacroEvent, down: bool) -> None:
+        loc = self._bg_locate(event)
+        if loc is None:
+            return
+        hwnd, cx, cy = loc
+        btn = (event.button or "left").lower()
+        if btn not in _BUTTON_MESSAGES:
+            btn = "left"
+        down_msg, up_msg, _mk_flag, xbutton = _BUTTON_MESSAGES[btn]
+        lparam = make_lparam(cx, cy)
+
+        # Hover first (state before the transition) so the control sees the pointer arrive
+        self._post(hwnd, WM_MOUSEMOVE, self._bg_mk_state(), lparam)
+        if down:
+            self._held_buttons.add(btn)
+        else:
+            self._held_buttons.discard(btn)
+        # Button message wParam carries the state *after* the transition (+ XBUTTON id)
+        self._post(hwnd, down_msg if down else up_msg, self._bg_mk_state() | (xbutton << 16), lparam)
+
+    def _bg_scroll(self, event: MacroEvent) -> None:
+        loc = self._bg_locate(event)
+        if loc is None:
+            return
+        hwnd = loc[0]
+        # Wheel messages carry *screen* coordinates in lParam
+        sx = event.x if event.x is not None else 0
+        sy = event.y if event.y is not None else 0
+        lparam = make_lparam(sx, sy)
+        state = self._bg_mk_state()
+        if event.dy:
+            delta = (int(event.dy) * WHEEL_DELTA) & 0xFFFF
+            self._post(hwnd, WM_MOUSEWHEEL, (delta << 16) | state, lparam)
+        if event.dx:
+            delta = (int(event.dx) * WHEEL_DELTA) & 0xFFFF
+            self._post(hwnd, WM_MOUSEHWHEEL, (delta << 16) | state, lparam)
+
+    def _bg_key_lparam(self, vk: int, down: bool) -> int:
+        scan = (int(_user32.MapVirtualKeyW(vk, MAPVK_VK_TO_VSC)) & 0xFF) if IS_WINDOWS else 0
+        lparam = 1 | (scan << 16)  # repeat count 1 + scan code
+        if vk in EXTENDED_VKS:
+            lparam |= 1 << 24
+        if not down:
+            lparam |= (1 << 30) | (1 << 31)  # previous-state + transition bits
+        return lparam
+
+    def _bg_key(self, event: MacroEvent, down: bool) -> None:
+        if not self._target_hwnd:
+            return
+        hwnd = self._bg_last_hwnd or self._target_hwnd
+        vk = self._resolve_vk(event)
+        if vk is not None:
+            self._post(hwnd, WM_KEYDOWN if down else WM_KEYUP, vk, self._bg_key_lparam(vk, down))
+            if down:
+                self._held_vks.add(vk)
+            else:
+                self._held_vks.discard(vk)
+        elif down and event.char and len(event.char) == 1:
+            self._post(hwnd, WM_CHAR, ord(event.char), 1)
+
+    def _dispatch_background(self, event: MacroEvent) -> None:
+        match event.event_type:
+            case EventType.MOUSE_MOVE:
+                if event.x is not None and event.y is not None:
+                    loc = self._bg_locate(event)
+                    if loc is not None:
+                        self._post(loc[0], WM_MOUSEMOVE, self._bg_mk_state(), make_lparam(loc[1], loc[2]))
+            case EventType.MOUSE_DOWN:
+                self._bg_button(event, down=True)
+            case EventType.MOUSE_UP:
+                self._bg_button(event, down=False)
+            case EventType.MOUSE_SCROLL:
+                self._bg_scroll(event)
+            case EventType.KEY_DOWN:
+                self._bg_key(event, down=True)
+            case EventType.KEY_UP:
+                self._bg_key(event, down=False)
+
+    # --- InputBackend API ----------------------------------------------------
     def dispatch(self, event: MacroEvent) -> None:
+        if self._mode == PlaybackMode.BACKGROUND:
+            self._dispatch_background(event)
+            return
+        if self._mode == PlaybackMode.SNAP_BACK:
+            self._dispatch_snap_back(event)
+            return
         match event.event_type:
             case EventType.MOUSE_MOVE:
                 if event.x is not None and event.y is not None:
@@ -413,8 +726,33 @@ class Win32InputBackend:
             case EventType.KEY_UP:
                 self._send_key(event, down=False)
 
+    def _release_all_background(self) -> None:
+        hwnd = self._bg_last_hwnd or self._target_hwnd
+        lparam = make_lparam(*self._bg_last_client)
+        for btn in list(self._held_buttons):
+            self._held_buttons.discard(btn)
+            info = _BUTTON_MESSAGES.get(btn)
+            if info is None:
+                continue
+            try:
+                self._post(hwnd, info[1], self._bg_mk_state() | (info[3] << 16), lparam)
+            except Exception:
+                pass
+        self._held_buttons.clear()
+
+        for vk in list(self._held_vks):
+            try:
+                self._post(hwnd, WM_KEYUP, vk, self._bg_key_lparam(vk, down=False))
+            except Exception:
+                pass
+        self._held_vks.clear()
+
     def release_all_held(self) -> None:
         """Ensure no mouse buttons or keyboard keys remain stuck after stop/abort."""
+        if self._mode == PlaybackMode.BACKGROUND:
+            self._release_all_background()
+            return
+
         for btn in list(self._held_buttons):
             try:
                 self._mouse_button(btn, down=False)
@@ -432,3 +770,10 @@ class Win32InputBackend:
             except Exception:
                 pass
         self._held_vks.clear()
+
+        # Snap-Back: never leave the user's cursor parked on the target after an abort
+        if self._mode == PlaybackMode.SNAP_BACK:
+            try:
+                self._restore_snap_cursor()
+            except Exception:
+                pass

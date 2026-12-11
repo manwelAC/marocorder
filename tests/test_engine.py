@@ -16,11 +16,13 @@ from macrocorder.core.models import (
     MacroEvent,
     MacroRecording,
     PlaybackConfig,
+    PlaybackMode,
     targets_to_recording,
 )
 from macrocorder.core.player import MacroPlayer, PlaybackProgress
 from macrocorder.core.settings import AppSettings, SettingsStore
 from macrocorder.core.storage import MacroStorage
+from macrocorder.core.win32_input import make_lparam
 
 
 class FakeInputBackend:
@@ -256,3 +258,165 @@ def test_multi_target_sequence_compile_play_and_save(tmp_path: Path) -> None:
     assert (reloaded.targets[1].x, reloaded.targets[1].y, reloaded.targets[1].button) == (250, 400, "right")
 
 
+
+
+def test_playback_config_roundtrip_modes_and_jitter() -> None:
+    cfg = PlaybackConfig(
+        speed=2.0,
+        loop_mode=LoopMode.COUNT,
+        loop_count=4,
+        playback_mode=PlaybackMode.SNAP_BACK,
+        target_hwnd=0x1234,
+        jitter_time_ms=40,
+        jitter_pos_px=5,
+    )
+    loaded = PlaybackConfig.from_dict(cfg.to_dict())
+    assert loaded.playback_mode == PlaybackMode.SNAP_BACK
+    assert loaded.target_hwnd == 0x1234
+    assert (loaded.jitter_time_ms, loaded.jitter_pos_px) == (40, 5)
+    assert (loaded.speed, loaded.loop_mode, loaded.loop_count) == (2.0, LoopMode.COUNT, 4)
+
+    # Old / partial dicts fall back to safe defaults
+    legacy = PlaybackConfig.from_dict({"speed": 1.5, "loop_mode": "infinite"})
+    assert legacy.playback_mode == PlaybackMode.STANDARD
+    assert legacy.target_hwnd is None
+    assert (legacy.jitter_time_ms, legacy.jitter_pos_px) == (0, 0)
+    assert PlaybackConfig.from_dict({"playback_mode": "bogus"}).playback_mode == PlaybackMode.STANDARD
+
+
+def test_settings_roundtrip_playback_mode_and_jitter(tmp_path: Path) -> None:
+    path = tmp_path / "settings.json"
+    store = SettingsStore(path)
+    fresh = store.load()
+    assert fresh.playback_mode == "standard"
+    assert fresh.jitter_enabled is False
+    assert (fresh.jitter_time_ms, fresh.jitter_pos_px) == (25, 3)
+
+    fresh.playback_mode = "background"
+    fresh.jitter_enabled = True
+    fresh.jitter_time_ms = 60
+    fresh.jitter_pos_px = 7
+    store.save(fresh)
+
+    reloaded = SettingsStore(path).load()
+    assert reloaded.playback_mode == "background"
+    assert reloaded.jitter_enabled is True
+    assert (reloaded.jitter_time_ms, reloaded.jitter_pos_px) == (60, 7)
+
+    # Settings files written before these fields existed still load with defaults
+    old = AppSettings.from_dict({"hotkey_record": "F9", "speed": 2.0, "loop_mode": "count"})
+    assert old.hotkey_record == "F9"
+    assert old.playback_mode == "standard"
+    assert old.jitter_enabled is False
+    assert (old.jitter_time_ms, old.jitter_pos_px) == (25, 3)
+    assert AppSettings.from_dict({"playback_mode": "nonsense"}).playback_mode == "standard"
+
+
+def _click_pairs_recording(clicks: int) -> MacroRecording:
+    events: list[MacroEvent] = []
+    t = 0.0
+    for i in range(clicks):
+        x, y = 300 + i * 10, 400 - i * 10
+        button = "right" if i % 3 == 2 else "left"
+        events.append(MacroEvent(timestamp=t, event_type=EventType.MOUSE_DOWN, x=x, y=y, button=button))
+        events.append(MacroEvent(timestamp=t + 0.002, event_type=EventType.MOUSE_UP, x=x, y=y, button=button))
+        t += 0.004
+    return MacroRecording(name="Clicks", events=events)
+
+
+def test_coordinate_jitter_bounded_and_shared_per_click() -> None:
+    rec = _click_pairs_recording(40)
+    original = [(e.x, e.y) for e in rec.events]
+    backend = FakeInputBackend()
+    done = threading.Event()
+    player = MacroPlayer(backend=backend, on_finished=lambda _ok: done.set())
+    cfg = PlaybackConfig(speed=4.0, loop_mode=LoopMode.ONCE, jitter_pos_px=4)
+    assert player.play(rec, cfg)
+    assert done.wait(timeout=3.0)
+
+    dispatched = [ev for _t, ev in backend.dispatched]
+    assert len(dispatched) == len(rec.events)
+    # Recorded macro is never mutated
+    assert [(e.x, e.y) for e in rec.events] == original
+
+    offsets_seen: set[tuple[int, int]] = set()
+    for i in range(0, len(dispatched), 2):
+        down, up = dispatched[i], dispatched[i + 1]
+        src_down, src_up = rec.events[i], rec.events[i + 1]
+        assert down.event_type == EventType.MOUSE_DOWN and up.event_type == EventType.MOUSE_UP
+        d_off = (down.x - src_down.x, down.y - src_down.y)
+        u_off = (up.x - src_up.x, up.y - src_up.y)
+        assert d_off == u_off, "MOUSE_DOWN and its MOUSE_UP must share the same jitter offset"
+        assert -4 <= d_off[0] <= 4 and -4 <= d_off[1] <= 4
+        offsets_seen.add(d_off)
+    assert len(offsets_seen) > 1, "offsets should vary between click sequences"
+
+
+def test_no_jitter_keeps_exact_coordinates() -> None:
+    rec = _click_pairs_recording(5)
+    backend = FakeInputBackend()
+    done = threading.Event()
+    player = MacroPlayer(backend=backend, on_finished=lambda _ok: done.set())
+    assert player.play(rec, PlaybackConfig(speed=4.0))
+    assert done.wait(timeout=3.0)
+    assert [(ev.x, ev.y) for _t, ev in backend.dispatched] == [(e.x, e.y) for e in rec.events]
+
+
+def test_timing_jitter_applied_and_stop_cancels_instantly() -> None:
+    rec = _click_pairs_recording(10)  # recorded span: ~0.038s
+    backend = FakeInputBackend()
+    done = threading.Event()
+    player = MacroPlayer(backend=backend, on_finished=lambda _ok: done.set())
+    cfg = PlaybackConfig(speed=1.0, loop_mode=LoopMode.ONCE, jitter_time_ms=30)
+    t0 = time.perf_counter()
+    assert player.play(rec, cfg)
+    assert done.wait(timeout=3.0)
+    elapsed = time.perf_counter() - t0
+    # 20 click events each add U(0, 30ms): expected ~0.3s extra, vastly beyond the 0.038s recording
+    assert elapsed > 0.1
+    gaps = [b[0] - a[0] for a, b in zip(backend.dispatched, backend.dispatched[1:])]
+    assert max(gaps) > 0.005
+
+    # Large timing jitter + large loop gap: stop() must still cancel immediately
+    backend2 = FakeInputBackend()
+    done2 = threading.Event()
+    flags: list[bool] = []
+    player2 = MacroPlayer(backend=backend2, on_finished=lambda ok: (flags.append(ok), done2.set()))
+    cfg2 = PlaybackConfig(
+        speed=1.0,
+        loop_mode=LoopMode.INFINITE,
+        loop_delay_ms=5000,
+        jitter_time_ms=5000,
+    )
+    assert player2.play(rec, cfg2)
+    time.sleep(0.1)
+    t_stop = time.perf_counter()
+    player2.stop()
+    assert done2.wait(timeout=1.0)
+    assert time.perf_counter() - t_stop < 0.2
+    assert flags == [False]
+    assert backend2.released_count == 1
+
+
+class ConfigurableFakeBackend(FakeInputBackend):
+    def __init__(self) -> None:
+        super().__init__()
+        self.configured: list[tuple[PlaybackMode, int | None]] = []
+
+    def configure(self, mode: PlaybackMode, target_hwnd: int | None = None) -> None:
+        self.configured.append((mode, target_hwnd))
+
+
+def test_player_configures_backend_playback_mode() -> None:
+    backend = ConfigurableFakeBackend()
+    done = threading.Event()
+    player = MacroPlayer(backend=backend, on_finished=lambda _ok: done.set())
+    cfg = PlaybackConfig(speed=4.0, playback_mode=PlaybackMode.BACKGROUND, target_hwnd=0xBEEF)
+    assert player.play(_sample_recording(), cfg)
+    assert done.wait(timeout=3.0)
+    assert backend.configured == [(PlaybackMode.BACKGROUND, 0xBEEF)]
+
+
+def test_make_lparam_packs_client_coords() -> None:
+    assert make_lparam(10, 20) == (20 << 16) | 10
+    assert make_lparam(-1, -2) == (0xFFFE << 16) | 0xFFFF

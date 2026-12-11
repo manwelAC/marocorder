@@ -23,6 +23,14 @@ class LoopMode(str, Enum):
     INFINITE = "infinite"
 
 
+class PlaybackMode(str, Enum):
+    """How replayed mouse input reaches the target application."""
+
+    STANDARD = "standard"      # OS-level SendInput; the real cursor follows the macro
+    BACKGROUND = "background"  # Win32 PostMessageW to a target HWND; the real cursor never moves
+    SNAP_BACK = "snap_back"    # SendInput click, then the cursor is restored to where the user left it
+
+
 @dataclass(slots=True)
 class MacroEvent:
     """Single timestamped mouse or keyboard action."""
@@ -128,9 +136,52 @@ class PlaybackConfig:
     loop_count: int = 3
     loop_delay_ms: int = 250
     start_delay_ms: int = 0
+    playback_mode: PlaybackMode = PlaybackMode.STANDARD
+    target_hwnd: int | None = None
+    jitter_time_ms: int = 0
+    jitter_pos_px: int = 0
 
     def clamped_speed(self) -> float:
         return max(0.1, min(10.0, float(self.speed)))
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "speed": float(self.speed),
+            "loop_mode": self.loop_mode.value,
+            "loop_count": int(self.loop_count),
+            "loop_delay_ms": int(self.loop_delay_ms),
+            "start_delay_ms": int(self.start_delay_ms),
+            "playback_mode": self.playback_mode.value,
+            "jitter_time_ms": int(self.jitter_time_ms),
+            "jitter_pos_px": int(self.jitter_pos_px),
+        }
+        if self.target_hwnd is not None:
+            data["target_hwnd"] = int(self.target_hwnd)
+        return data
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> PlaybackConfig:
+        defaults = cls()
+        try:
+            loop_mode = LoopMode(raw.get("loop_mode", defaults.loop_mode.value))
+        except ValueError:
+            loop_mode = defaults.loop_mode
+        try:
+            playback_mode = PlaybackMode(raw.get("playback_mode", defaults.playback_mode.value))
+        except ValueError:
+            playback_mode = defaults.playback_mode
+        hwnd = raw.get("target_hwnd")
+        return cls(
+            speed=float(raw.get("speed", defaults.speed)),
+            loop_mode=loop_mode,
+            loop_count=int(raw.get("loop_count", defaults.loop_count)),
+            loop_delay_ms=max(0, int(raw.get("loop_delay_ms", defaults.loop_delay_ms))),
+            start_delay_ms=max(0, int(raw.get("start_delay_ms", defaults.start_delay_ms))),
+            playback_mode=playback_mode,
+            target_hwnd=int(hwnd) if hwnd else None,
+            jitter_time_ms=max(0, int(raw.get("jitter_time_ms", defaults.jitter_time_ms))),
+            jitter_pos_px=max(0, int(raw.get("jitter_pos_px", defaults.jitter_pos_px))),
+        )
 
 
 @dataclass(slots=True)
