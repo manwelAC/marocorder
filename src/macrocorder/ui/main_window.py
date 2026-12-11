@@ -34,7 +34,7 @@ from macrocorder.core.player import MacroPlayer, PlaybackProgress
 from macrocorder.core.recorder import MacroRecorder
 from macrocorder.core.settings import AppSettings, SettingsStore
 from macrocorder.core.storage import MacroStorage
-from macrocorder.core.win32_input import get_window_title, is_window_valid
+from macrocorder.core.win32_input import get_window_title, is_window_minimized, is_window_valid
 from macrocorder.ui import icons
 from macrocorder.ui.floating_hud import FloatingHUD
 from macrocorder.ui.settings_panel import SettingsPanel
@@ -62,7 +62,21 @@ PLAYBACK_MODE_LABELS = ["Standard", "Ghost BG", "Snap-Back"]
 PLAYBACK_MODE_HINTS = [
     "Real cursor replays the macro",
     "Posts clicks to the picked window · cursor stays free",
-    "Clicks, then snaps your cursor straight back",
+    "Clicks, then snaps your cursor back to where it was",
+]
+# Longer explanations shown as tooltips (the inline hint row only has room for one line)
+PLAYBACK_MODE_TOOLTIPS = [
+    "Standard: the real mouse cursor and keyboard replay the macro exactly as recorded.",
+    "Ghost BG: posts mouse/keyboard messages straight to the picked window; your cursor and "
+    "focus stay free.\n"
+    "• Clicks use the recorded screen positions, so don't move or resize the target window.\n"
+    "• The target must stay open and not minimized.\n"
+    "• Modifier shortcuts (Ctrl+C, Shift+click, ...) usually don't work in the background.\n"
+    "• Many games and DirectInput / raw-input apps ignore background input entirely.",
+    "Snap-Back: each click moves the real cursor, clicks, then snaps the cursor back to where it "
+    "was at the press.\n"
+    "• Clicks activate the target window, so keystrokes that follow go to that window.\n"
+    "• Drags are replayed while the button is held.",
 ]
 
 
@@ -578,7 +592,7 @@ class MacrocorderWindow(QWidget):
         mi_lay.addWidget(self.target_window_row, 1)
         layout.addWidget(mode_info)
 
-        # Humanizer jitter row: toggle + ± ms + ± px
+        # Humanizer jitter row: toggle + +ms (delay only) + ±px (symmetric)
         jitter_row = QHBoxLayout()
         jitter_row.setContentsMargins(2, 2, 2, 0)
         jitter_row.setSpacing(8)
@@ -587,10 +601,13 @@ class MacrocorderWindow(QWidget):
         self.jitter_ms_spin = QSpinBox()
         self.jitter_ms_spin.setRange(1, 1000)
         self.jitter_ms_spin.setValue(25)
-        self.jitter_ms_spin.setPrefix("±")
+        self.jitter_ms_spin.setPrefix("+")
         self.jitter_ms_spin.setSuffix(" ms")
         self.jitter_ms_spin.setFixedSize(80, 28)
-        self.jitter_ms_spin.setToolTip("Random extra delay (0..N ms) before each click / key and between loops")
+        self.jitter_ms_spin.setToolTip(
+            "Random extra delay (+0..N ms, never earlier) before each click / key press and "
+            "between loops. Releases keep the recorded hold time; delays don't accumulate."
+        )
         self.jitter_ms_spin.valueChanged.connect(self._on_jitter_value_changed)
         self.jitter_px_spin = QSpinBox()
         self.jitter_px_spin.setRange(1, 50)
@@ -839,9 +856,11 @@ class MacrocorderWindow(QWidget):
         idx = PLAYBACK_MODES.index(self._playback_mode)
         is_ghost = self._playback_mode == PlaybackMode.BACKGROUND
         self.mode_hint_lbl.setText(PLAYBACK_MODE_HINTS[idx])
+        self.mode_hint_lbl.setToolTip(PLAYBACK_MODE_TOOLTIPS[idx])
         self.mode_hint_lbl.setVisible(not is_ghost)
         self.target_window_row.setVisible(is_ghost)
-        self.target_window_row.setToolTip(PLAYBACK_MODE_HINTS[idx])
+        self.target_window_row.setToolTip(PLAYBACK_MODE_TOOLTIPS[idx])
+        self.mode_segment.setToolTip(PLAYBACK_MODE_TOOLTIPS[idx])
         self._update_target_window_label()
 
     def _update_target_window_label(self) -> None:
@@ -928,11 +947,20 @@ class MacrocorderWindow(QWidget):
             self._show_toast("Record or load a macro first")
             return
 
-        if self._playback_mode == PlaybackMode.BACKGROUND and not is_window_valid(self._target_hwnd):
-            self._target_hwnd = None
-            self._update_target_window_label()
-            self._show_toast("Ghost BG needs a target window — click Pick Window")
-            return
+        if self._playback_mode == PlaybackMode.BACKGROUND:
+            if not is_window_valid(self._target_hwnd):
+                had_target = self._target_hwnd is not None
+                self._target_hwnd = None
+                self._update_target_window_label()
+                self._show_toast(
+                    "Ghost BG target window was closed — pick it again"
+                    if had_target
+                    else "Ghost BG needs a target window — click Pick Window"
+                )
+                return
+            if is_window_minimized(self._target_hwnd):
+                self._show_toast("Ghost BG target is minimized — restore it, then play")
+                return
 
         # Make target pins click-through BEFORE starting playback so target #1 never intercepts click #1
         has_targets = bool(self._target_overlay.targets)

@@ -270,9 +270,12 @@ def test_playback_config_roundtrip_modes_and_jitter() -> None:
         jitter_time_ms=40,
         jitter_pos_px=5,
     )
-    loaded = PlaybackConfig.from_dict(cfg.to_dict())
+    raw = cfg.to_dict()
+    # target_hwnd is runtime-only: never serialized
+    assert "target_hwnd" not in raw
+    loaded = PlaybackConfig.from_dict(raw)
     assert loaded.playback_mode == PlaybackMode.SNAP_BACK
-    assert loaded.target_hwnd == 0x1234
+    assert loaded.target_hwnd is None
     assert (loaded.jitter_time_ms, loaded.jitter_pos_px) == (40, 5)
     assert (loaded.speed, loaded.loop_mode, loaded.loop_count) == (2.0, LoopMode.COUNT, 4)
 
@@ -282,6 +285,9 @@ def test_playback_config_roundtrip_modes_and_jitter() -> None:
     assert legacy.target_hwnd is None
     assert (legacy.jitter_time_ms, legacy.jitter_pos_px) == (0, 0)
     assert PlaybackConfig.from_dict({"playback_mode": "bogus"}).playback_mode == PlaybackMode.STANDARD
+    # from_dict stays tolerant of a target_hwnd (older dicts / runtime-built dicts)
+    assert PlaybackConfig.from_dict({"target_hwnd": 0x1234}).target_hwnd == 0x1234
+    assert PlaybackConfig.from_dict({"target_hwnd": "junk"}).target_hwnd is None
 
 
 def test_settings_roundtrip_playback_mode_and_jitter(tmp_path: Path) -> None:
@@ -310,6 +316,16 @@ def test_settings_roundtrip_playback_mode_and_jitter(tmp_path: Path) -> None:
     assert old.jitter_enabled is False
     assert (old.jitter_time_ms, old.jitter_pos_px) == (25, 3)
     assert AppSettings.from_dict({"playback_mode": "nonsense"}).playback_mode == "standard"
+
+
+def test_settings_jitter_enabled_parsed_robustly() -> None:
+    for raw, expected in [
+        (True, True), (False, False), (1, True), (0, False),
+        ("true", True), ("True", True), ("1", True), ("yes", True), ("on", True),
+        ("false", False), ("FALSE", False), ("0", False), ("no", False), ("off", False), ("", False),
+        (None, False), ("garbage", False), ([1], False),
+    ]:
+        assert AppSettings.from_dict({"jitter_enabled": raw}).jitter_enabled is expected, raw
 
 
 def _click_pairs_recording(clicks: int) -> MacroRecording:
@@ -372,8 +388,8 @@ def test_timing_jitter_applied_and_stop_cancels_instantly() -> None:
     assert player.play(rec, cfg)
     assert done.wait(timeout=3.0)
     elapsed = time.perf_counter() - t0
-    # 20 click events each add U(0, 30ms): expected ~0.3s extra, vastly beyond the 0.038s recording
-    assert elapsed > 0.1
+    # Non-cumulative: the whole run lasts at most recording (0.038s) + one jitter (0.030s)
+    assert elapsed < 0.038 + 0.030 + 0.1
     gaps = [b[0] - a[0] for a, b in zip(backend.dispatched, backend.dispatched[1:])]
     assert max(gaps) > 0.005
 
@@ -396,6 +412,61 @@ def test_timing_jitter_applied_and_stop_cancels_instantly() -> None:
     assert time.perf_counter() - t_stop < 0.2
     assert flags == [False]
     assert backend2.released_count == 1
+
+
+def _long_mixed_recording(pairs: int) -> list[MacroEvent]:
+    """Many click / key taps interleaved with moves, each press held for a known time."""
+    events: list[MacroEvent] = []
+    t = 0.0
+    for i in range(pairs):
+        events.append(MacroEvent(timestamp=t, event_type=EventType.MOUSE_MOVE, x=i, y=i))
+        if i % 2:
+            events.append(MacroEvent(timestamp=t + 0.01, event_type=EventType.KEY_DOWN, key="a", vk=0x41))
+            events.append(MacroEvent(timestamp=t + 0.05, event_type=EventType.KEY_UP, key="a", vk=0x41))
+        else:
+            events.append(MacroEvent(timestamp=t + 0.01, event_type=EventType.MOUSE_DOWN, x=i, y=i, button="left"))
+            events.append(MacroEvent(timestamp=t + 0.03, event_type=EventType.MOUSE_MOVE, x=i + 1, y=i))
+            events.append(MacroEvent(timestamp=t + 0.05, event_type=EventType.MOUSE_UP, x=i + 1, y=i, button="left"))
+        t += 0.1
+    return events
+
+
+def test_timing_jitter_non_cumulative_and_preserves_holds() -> None:
+    events = _long_mixed_recording(500)  # 1000+ jittered press/release events, ~50s recorded
+    jitter_sec = 0.040
+    player = MacroPlayer(backend=FakeInputBackend())
+    offsets = player._plan_offsets(events, speed=1.0, jitter_sec=jitter_sec)
+    assert len(offsets) == len(events)
+
+    first = events[0].timestamp
+    shifts = [off - (ev.timestamp - first) for off, ev in zip(offsets, events)]
+    # Total drift never exceeds one jitter window, no matter how long the macro is
+    assert all(-1e-9 <= s <= jitter_sec + 1e-9 for s in shifts)
+    assert abs(shifts[-1]) <= jitter_sec + 1e-9
+    # Order always holds
+    assert all(b >= a for a, b in zip(offsets, offsets[1:]))
+    # Jitter is actually applied and varies
+    press_shifts = [s for s, ev in zip(shifts, events) if ev.event_type in (EventType.MOUSE_DOWN, EventType.KEY_DOWN)]
+    assert max(press_shifts) > 0.01 and len({round(s, 6) for s in press_shifts}) > 10
+
+    # Each release reuses its press's shift: hold durations are exactly preserved
+    for i, ev in enumerate(events):
+        if ev.event_type in (EventType.MOUSE_DOWN, EventType.KEY_DOWN):
+            j = next(
+                k for k in range(i + 1, len(events))
+                if events[k].event_type in (EventType.MOUSE_UP, EventType.KEY_UP)
+            )
+            recorded_hold = events[j].timestamp - ev.timestamp
+            assert abs((offsets[j] - offsets[i]) - recorded_hold) < 1e-9
+
+    # Speed scaling still applies to the recorded offsets; jitter stays bounded in real seconds
+    fast = player._plan_offsets(events, speed=2.0, jitter_sec=jitter_sec)
+    assert all(
+        -1e-9 <= off - (ev.timestamp - first) / 2.0 <= jitter_sec + 1e-9 for off, ev in zip(fast, events)
+    )
+    # No jitter -> exact recorded schedule
+    exact = player._plan_offsets(events, speed=1.0, jitter_sec=0.0)
+    assert exact == [ev.timestamp - first for ev in events]
 
 
 class ConfigurableFakeBackend(FakeInputBackend):

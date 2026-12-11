@@ -90,6 +90,11 @@ _BUTTON_MESSAGES: dict[str, tuple[int, int, int, int]] = {
 }
 
 
+def _clamp_int16(value: int) -> int:
+    """Clamp to the signed 16-bit range used by the wheel-delta high word of wParam."""
+    return max(-0x8000, min(0x7FFF, int(value)))
+
+
 def make_lparam(lo: int, hi: int) -> int:
     """Pack two 16-bit values into a mouse-message lParam: ((hi & 0xFFFF) << 16) | (lo & 0xFFFF)."""
     return ((int(hi) & 0xFFFF) << 16) | (int(lo) & 0xFFFF)
@@ -225,6 +230,26 @@ if IS_WINDOWS:
     _user32.ChildWindowFromPointEx.restype = wintypes.HWND
     _user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
     _user32.PostMessageW.restype = wintypes.BOOL
+    _user32.IsIconic.argtypes = (wintypes.HWND,)
+    _user32.IsIconic.restype = wintypes.BOOL
+
+    # Per-thread DPI context APIs (Windows 10 1607+); absent on older Windows.
+    _DPI_CONTEXT_FUNCS_AVAILABLE = all(
+        hasattr(_user32, name)
+        for name in ("GetWindowDpiAwarenessContext", "SetThreadDpiAwarenessContext")
+    )
+    if _DPI_CONTEXT_FUNCS_AVAILABLE:
+        _user32.GetWindowDpiAwarenessContext.argtypes = (wintypes.HWND,)
+        _user32.GetWindowDpiAwarenessContext.restype = ctypes.c_void_p
+        _user32.SetThreadDpiAwarenessContext.argtypes = (ctypes.c_void_p,)
+        _user32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+    _PHYS_TO_LOGICAL_AVAILABLE = hasattr(_user32, "PhysicalToLogicalPointForPerMonitorDPI")
+    if _PHYS_TO_LOGICAL_AVAILABLE:
+        _user32.PhysicalToLogicalPointForPerMonitorDPI.argtypes = (
+            wintypes.HWND,
+            ctypes.POINTER(wintypes.POINT),
+        )
+        _user32.PhysicalToLogicalPointForPerMonitorDPI.restype = wintypes.BOOL
 
 
 def enable_per_monitor_dpi_awareness() -> None:
@@ -363,15 +388,85 @@ def is_window_valid(hwnd: int | None) -> bool:
         return False
 
 
+def is_window_minimized(hwnd: int | None) -> bool:
+    """True when `hwnd` is minimized (IsIconic)."""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    try:
+        return bool(_user32.IsIconic(wintypes.HWND(int(hwnd))))
+    except Exception:
+        return False
+
+
+class _TargetDpiContext:
+    """Temporarily run this thread under the target window's DPI awareness context.
+
+    Macrocorder is per-monitor DPI aware, so ScreenToClient would otherwise yield
+    physical client coordinates (the input point must already be in the target's screen
+    space, see physical_to_target_screen_point). A DPI-unaware / system-aware target at >100% scaling
+    expects logical (virtualized) coordinates in its mouse messages; adopting the
+    target's own awareness context makes Windows do that conversion for us. On Windows
+    builds without these APIs this is a no-op (physical coordinates are used as before).
+    NOTE: not yet verified against real DPI-unaware applications.
+    """
+
+    def __init__(self, hwnd: int) -> None:
+        self._hwnd = int(hwnd)
+        self._previous = None
+
+    def __enter__(self) -> "_TargetDpiContext":
+        if IS_WINDOWS and _DPI_CONTEXT_FUNCS_AVAILABLE:
+            try:
+                ctx = _user32.GetWindowDpiAwarenessContext(wintypes.HWND(self._hwnd))
+                if ctx:
+                    self._previous = _user32.SetThreadDpiAwarenessContext(ctx) or None
+            except Exception:
+                self._previous = None
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        if self._previous is not None:
+            try:
+                _user32.SetThreadDpiAwarenessContext(self._previous)
+            except Exception:
+                pass
+            self._previous = None
+
+
 def resolve_child_at_point(target_hwnd: int, x: int, y: int) -> tuple[int, int, int]:
     """Find the deepest visible child control of `target_hwnd` under screen point (x, y).
 
-    Returns (hwnd, client_x, client_y), client coordinates being relative to that hwnd.
+    Returns (hwnd, client_x, client_y), client coordinates being relative to that hwnd
+    and expressed in the target's own DPI coordinate space (see _TargetDpiContext).
     Falls back to `target_hwnd` itself when no child control covers the point.
     """
     hwnd = int(target_hwnd)
     if not IS_WINDOWS:
         return (hwnd, int(x), int(y))
+    lx, ly = physical_to_target_screen_point(hwnd, x, y)
+    with _TargetDpiContext(hwnd):
+        return _resolve_child_at_point(hwnd, lx, ly)
+
+
+def physical_to_target_screen_point(hwnd: int, x: int, y: int) -> tuple[int, int]:
+    """Convert a physical screen point into `hwnd`'s (possibly DPI-virtualized) screen space.
+
+    Identity for per-monitor-aware targets, at 100% scaling, and on Windows builds that
+    lack PhysicalToLogicalPointForPerMonitorDPI (Windows 8.1+).
+    """
+    if not IS_WINDOWS or not hwnd or not _PHYS_TO_LOGICAL_AVAILABLE:
+        return (int(x), int(y))
+    try:
+        pt = wintypes.POINT(int(x), int(y))
+        if _user32.PhysicalToLogicalPointForPerMonitorDPI(wintypes.HWND(int(hwnd)), ctypes.byref(pt)):
+            return (int(pt.x), int(pt.y))
+    except Exception:
+        pass
+    return (int(x), int(y))
+
+
+def _resolve_child_at_point(target_hwnd: int, x: int, y: int) -> tuple[int, int, int]:
+    hwnd = target_hwnd
     flags = CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT
     for _ in range(32):  # guard against pathological window hierarchies
         pt = wintypes.POINT(int(x), int(y))
@@ -394,7 +489,8 @@ class Win32InputBackend:
     Dispatch modes (see PlaybackMode):
       * STANDARD   - SendInput; the real cursor follows the macro.
       * SNAP_BACK  - SendInput clicks, but the user's cursor is snapshotted on button
-                     down and restored right after button up. Pure moves are skipped.
+                     down and restored right after button up. Moves are replayed only
+                     while a button is held (drags); otherwise they are skipped.
       * BACKGROUND - PostMessageW straight to `target_hwnd` (or the child control under
                      the point); the real cursor and foreground window are untouched.
     """
@@ -564,7 +660,10 @@ class Win32InputBackend:
         has_pos = event.x is not None and event.y is not None
         match event.event_type:
             case EventType.MOUSE_MOVE:
-                return  # never drag the user's cursor around between clicks
+                # Between clicks the user's cursor is left alone; while a button is held
+                # (a drag) the moves must be replayed or the drag would break.
+                if self._held_buttons and has_pos:
+                    self._move_cursor_abs(event.x, event.y)
             case EventType.MOUSE_DOWN:
                 if self._snap_saved_pos is None:
                     self._snap_saved_pos = get_cursor_pos()
@@ -644,16 +743,16 @@ class Win32InputBackend:
         if loc is None:
             return
         hwnd = loc[0]
-        # Wheel messages carry *screen* coordinates in lParam
+        # Wheel messages carry *screen* coordinates (in the target's DPI space) in lParam
         sx = event.x if event.x is not None else 0
         sy = event.y if event.y is not None else 0
-        lparam = make_lparam(sx, sy)
+        lparam = make_lparam(*physical_to_target_screen_point(self._target_hwnd or hwnd, sx, sy))
         state = self._bg_mk_state()
         if event.dy:
-            delta = (int(event.dy) * WHEEL_DELTA) & 0xFFFF
+            delta = _clamp_int16(int(event.dy) * WHEEL_DELTA) & 0xFFFF
             self._post(hwnd, WM_MOUSEWHEEL, (delta << 16) | state, lparam)
         if event.dx:
-            delta = (int(event.dx) * WHEEL_DELTA) & 0xFFFF
+            delta = _clamp_int16(int(event.dx) * WHEEL_DELTA) & 0xFFFF
             self._post(hwnd, WM_MOUSEHWHEEL, (delta << 16) | state, lparam)
 
     def _bg_key_lparam(self, vk: int, down: bool) -> int:

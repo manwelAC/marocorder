@@ -145,7 +145,8 @@ class PlaybackConfig:
         return max(0.1, min(10.0, float(self.speed)))
 
     def to_dict(self) -> dict[str, Any]:
-        data: dict[str, Any] = {
+        # target_hwnd is runtime-only (HWNDs are per-session) and is never serialized.
+        return {
             "speed": float(self.speed),
             "loop_mode": self.loop_mode.value,
             "loop_count": int(self.loop_count),
@@ -155,9 +156,6 @@ class PlaybackConfig:
             "jitter_time_ms": int(self.jitter_time_ms),
             "jitter_pos_px": int(self.jitter_pos_px),
         }
-        if self.target_hwnd is not None:
-            data["target_hwnd"] = int(self.target_hwnd)
-        return data
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> PlaybackConfig:
@@ -170,7 +168,12 @@ class PlaybackConfig:
             playback_mode = PlaybackMode(raw.get("playback_mode", defaults.playback_mode.value))
         except ValueError:
             playback_mode = defaults.playback_mode
+        # Tolerate a target_hwnd in older dicts / runtime-built dicts; to_dict never writes it.
         hwnd = raw.get("target_hwnd")
+        try:
+            hwnd = int(hwnd) if hwnd else None
+        except (TypeError, ValueError):
+            hwnd = None
         return cls(
             speed=float(raw.get("speed", defaults.speed)),
             loop_mode=loop_mode,
@@ -178,7 +181,7 @@ class PlaybackConfig:
             loop_delay_ms=max(0, int(raw.get("loop_delay_ms", defaults.loop_delay_ms))),
             start_delay_ms=max(0, int(raw.get("start_delay_ms", defaults.start_delay_ms))),
             playback_mode=playback_mode,
-            target_hwnd=int(hwnd) if hwnd else None,
+            target_hwnd=hwnd or None,
             jitter_time_ms=max(0, int(raw.get("jitter_time_ms", defaults.jitter_time_ms))),
             jitter_pos_px=max(0, int(raw.get("jitter_pos_px", defaults.jitter_pos_px))),
         )

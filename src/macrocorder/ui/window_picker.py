@@ -65,12 +65,19 @@ class WindowPickerOverlay(QWidget):
             self.update()
             return
         hwnd, title = hit
-        if self._is_own_window(hwnd):
+        if self._is_own_window(hwnd) or self._is_overlay_window(hwnd):
             self._message = "That's Macrocorder — pick another window  ·  Esc to cancel"
             self.start()
             self.update()
             return
         self.picked.emit(hwnd, title)
+
+    def _is_overlay_window(self, hwnd: int) -> bool:
+        """True for this picker overlay itself (a race after hide() can still hit-test it)."""
+        try:
+            return int(hwnd) == int(self.winId())
+        except Exception:
+            return False
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:

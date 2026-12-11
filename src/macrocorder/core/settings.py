@@ -16,6 +16,27 @@ DEFAULT_STOP_HOTKEY = "Esc"
 PLAYBACK_MODE_VALUES = ("standard", "background", "snap_back")
 
 
+_TRUE_STRINGS = frozenset({"1", "true", "yes", "on"})
+_FALSE_STRINGS = frozenset({"0", "false", "no", "off", ""})
+
+
+def _parse_bool(value: Any, default: bool) -> bool:
+    """Parse a JSON value as a bool: real bools/ints as-is, "false"/"0"/"no"/"off" are False."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in _TRUE_STRINGS:
+            return True
+        if lowered in _FALSE_STRINGS:
+            return False
+    return default
+
+
 def default_settings_path() -> Path:
     """Return a durable Windows AppData path so settings survive rebuilds and restarts."""
     appdata = os.environ.get("APPDATA")
@@ -82,7 +103,7 @@ class AppSettings:
             loop_count=max(2, min(9999, int(raw.get("loop_count", defaults.loop_count)))),
             loop_delay_ms=max(0, min(30000, int(raw.get("loop_delay_ms", defaults.loop_delay_ms)))),
             playback_mode=mode if mode in PLAYBACK_MODE_VALUES else defaults.playback_mode,
-            jitter_enabled=bool(raw.get("jitter_enabled", defaults.jitter_enabled)),
+            jitter_enabled=_parse_bool(raw.get("jitter_enabled"), defaults.jitter_enabled),
             jitter_time_ms=max(0, min(1000, int(raw.get("jitter_time_ms", defaults.jitter_time_ms)))),
             jitter_pos_px=max(0, min(50, int(raw.get("jitter_pos_px", defaults.jitter_pos_px)))),
         )

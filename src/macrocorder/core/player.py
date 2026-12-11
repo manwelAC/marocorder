@@ -12,10 +12,18 @@ from macrocorder.core.models import EventType, LoopMode, MacroEvent, MacroRecord
 from macrocorder.core.win32_input import InputBackend, Win32InputBackend
 
 
-# Event types that receive humanizer timing jitter (clicks and key taps)
-_TIME_JITTER_TYPES = frozenset(
-    {EventType.MOUSE_DOWN, EventType.MOUSE_UP, EventType.KEY_DOWN, EventType.KEY_UP}
-)
+# Press events that receive humanizer timing jitter; the matching release reuses the same shift
+_PRESS_TYPES = frozenset({EventType.MOUSE_DOWN, EventType.KEY_DOWN})
+_RELEASE_TYPES = frozenset({EventType.MOUSE_UP, EventType.KEY_UP})
+
+
+def _press_key(ev: MacroEvent) -> tuple[str, object]:
+    """Identity that pairs a press with its release (mouse button, or key vk/name/char)."""
+    if ev.event_type in (EventType.MOUSE_DOWN, EventType.MOUSE_UP):
+        return ("mouse", (ev.button or "left").lower())
+    if ev.vk is not None:
+        return ("vk", int(ev.vk))
+    return ("key", ev.key or ev.char)
 
 
 @dataclass(slots=True)
@@ -123,6 +131,35 @@ class MacroPlayer:
             return ev
         return replace(ev, x=ev.x + offset[0], y=ev.y + offset[1])
 
+    def _plan_offsets(self, events: list[MacroEvent], speed: float, jitter_sec: float) -> list[float]:
+        """Target dispatch time (seconds from loop start) for every event of one loop.
+
+        Timing jitter is *non-cumulative*: each MOUSE_DOWN / KEY_DOWN gets its own random
+        delay U(0, jitter_sec) relative to its recorded timestamp, and the matching
+        MOUSE_UP / KEY_UP reuses that delay so hold durations are preserved. Every target is
+        clamped to be >= the previous one so event order always holds. Since each target is
+        at most (recorded offset + jitter_sec), total drift never exceeds jitter_sec.
+        """
+        if not events:
+            return []
+        first_ts = events[0].timestamp
+        shifts: dict[tuple[str, object], float] = {}
+        offsets: list[float] = []
+        prev = 0.0
+        for ev in events:
+            base = max(0.0, (ev.timestamp - first_ts) / speed)
+            shift = 0.0
+            if jitter_sec > 0.0:
+                if ev.event_type in _PRESS_TYPES:
+                    shift = self._rng.uniform(0.0, jitter_sec)
+                    shifts[_press_key(ev)] = shift
+                elif ev.event_type in _RELEASE_TYPES:
+                    shift = shifts.pop(_press_key(ev), 0.0)
+            target = max(prev, base + shift)
+            offsets.append(target)
+            prev = target
+        return offsets
+
     def _humanize_position(
         self,
         ev: MacroEvent,
@@ -144,7 +181,7 @@ class MacroPlayer:
             return self._offset_event(ev, next(reversed(active_offsets.values())))
         return ev
 
-    def _run_loop(self, events: list, config: PlaybackConfig) -> None:
+    def _run_loop(self, events: list[MacroEvent], config: PlaybackConfig) -> None:
         completed_normally = False
         speed = config.clamped_speed()
         total_events = len(events)
@@ -170,21 +207,15 @@ class MacroPlayer:
                     break
 
                 loop_idx += 1
+                offsets = self._plan_offsets(events, speed, jitter_time_sec)
                 loop_start = time.perf_counter()
-                first_ts = events[0].timestamp
-                # Accumulated humanizer delay: shifts this and every later event so ordering holds
-                jitter_shift = 0.0
                 active_offsets: dict[str, tuple[int, int]] = {}
 
                 for idx, ev in enumerate(events):
                     if self._stop_event.is_set():
                         return
 
-                    if jitter_time_sec > 0.0 and ev.event_type in _TIME_JITTER_TYPES:
-                        jitter_shift += self._rng.uniform(0.0, jitter_time_sec)
-                    target_offset = max(0.0, (ev.timestamp - first_ts) / speed) + jitter_shift
-                    now_offset = time.perf_counter() - loop_start
-                    wait_sec = target_offset - now_offset
+                    wait_sec = offsets[idx] - (time.perf_counter() - loop_start)
                     if wait_sec > 0.0:
                         if not self._interruptible_sleep(wait_sec):
                             return
