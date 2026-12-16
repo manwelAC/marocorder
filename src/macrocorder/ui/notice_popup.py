@@ -1,4 +1,4 @@
-"""Short notice on top of everything, for when neither the main window nor the HUD is visible."""
+"""Short notice on top of everything, for when the user works in another app and the HUD is hidden."""
 
 from __future__ import annotations
 

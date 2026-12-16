@@ -240,6 +240,8 @@ if IS_WINDOWS:
     _user32.GetCursorPos.restype = wintypes.BOOL
     _user32.WindowFromPoint.argtypes = (wintypes.POINT,)
     _user32.WindowFromPoint.restype = wintypes.HWND
+    _user32.GetForegroundWindow.argtypes = ()
+    _user32.GetForegroundWindow.restype = wintypes.HWND
     _user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
     _user32.GetAncestor.restype = wintypes.HWND
     _user32.GetWindowTextLengthW.argtypes = (wintypes.HWND,)
@@ -457,6 +459,16 @@ def get_window_class(hwnd: int) -> str:
         return buf.value
     except Exception:
         return ""
+
+
+def get_foreground_window() -> int | None:
+    """Return the HWND the user is working in, or None (e.g. while the focus changes)."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        return int(_user32.GetForegroundWindow() or 0) or None
+    except Exception:
+        return None
 
 
 def warning_beep() -> None:

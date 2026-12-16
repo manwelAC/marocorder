@@ -61,6 +61,7 @@ from macrocorder.core.virtual_windows import (
 from macrocorder.core.win32_input import (
     find_window_at_point_excluding,
     get_client_rect_screen,
+    get_foreground_window,
     get_root_window_at_point,
     get_window_exe_path,
     get_window_process_id,
@@ -1999,12 +2000,19 @@ class MacrocorderWindow(QWidget):
         QTimer.singleShot(3500, lambda: self.toast_label.setText("") if self.toast_label.text() == message else None)
 
     def _alert(self, message: str) -> None:
-        """Toast for something the user must notice even when the main window is out of sight."""
+        """Toast for something the user must notice even when the main window is out of sight.
+
+        A window that is open but covered by the game still counts as visible for Qt, so what
+        matters is whether the user is working in Macrocorder.
+        """
         self._show_toast(message)
         warning_beep()
         if self._hud.isVisible():
             self._hud.show_notice(message)
-        elif not self.isVisible() or self.isMinimized():
+            return
+        foreground = get_foreground_window()
+        in_app = foreground is not None and self._is_own_window(foreground)
+        if not in_app or not self.isVisible() or self.isMinimized():
             if self._notice_popup is None:
                 self._notice_popup = NoticePopup(self._theme)
             self._notice_popup.show_text(message)

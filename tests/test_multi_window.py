@@ -880,8 +880,30 @@ def test_host_playback_never_auto_picks(pin_window) -> None:
     assert win._player.is_playing
 
 
-def test_alert_reaches_the_user_when_the_window_is_hidden(app: QApplication, pin_window) -> None:
+@pytest.mark.parametrize("foreground", [A, None])
+def test_alert_reaches_the_user_when_the_game_covers_the_window(pin_window, monkeypatch, foreground) -> None:
     win = pin_window
+    monkeypatch.setattr(mw, "get_window_process_id", {A: 1, B: os.getpid()}.get)
+    front = [B]  # e.g. the settings or a dialog of this process
+    monkeypatch.setattr(mw, "get_foreground_window", lambda: front[0])
+    win._alert("working in Macrocorder")
+    assert win._notice_popup is None and win.beeps == [1]
+
+    front[0] = foreground
+    assert win.isVisible() and not win.isMinimized()
+    win._on_hotkey_play()
+    assert win._notice_popup.isVisible() and len(win.beeps) == 2
+    assert win._notice_popup.label.text() == "Ghost target: Win1000 — press Play again to start"
+
+    win._notice_popup.hide()
+    win._hud.show_playing("Loop 1", "1×")
+    win._alert("in the HUD")
+    assert not win._notice_popup.isVisible() and win._hud.notice_lbl.text() == "in the HUD"
+
+
+def test_alert_reaches_the_user_when_the_window_is_hidden(app: QApplication, pin_window, monkeypatch) -> None:
+    win = pin_window
+    monkeypatch.setattr(mw, "get_foreground_window", lambda: int(win.winId()))
     win._alert("shown in the main window")
     assert win._notice_popup is None and win.beeps == [1]
 
