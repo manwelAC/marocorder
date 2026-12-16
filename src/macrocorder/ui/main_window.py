@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QPoint, QRectF, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QMouseEvent, QPainter, QPen
+from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -76,6 +76,7 @@ from macrocorder.ui.targets_panel import TargetsPanel
 from macrocorder.ui.themes import THEME_ORDER, THEMES, ThemePalette, build_menu_stylesheet, build_stylesheet
 from macrocorder.ui.timeline import LibraryPanel, TimelinePanel
 from macrocorder.ui.virtual_window_dialog import NewWindowWatcher, VirtualWindowDialog
+from macrocorder.ui.window_drag import ScreenChangeSizeGuard, start_system_move
 from macrocorder.ui.window_picker import WindowPickerOverlay
 from macrocorder.ui.widgets import (
     IOSCard,
@@ -164,6 +165,15 @@ class MacrocorderWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.resize(900, 750)
         self.setMinimumSize(870, 730)
+        self.setMaximumSize(960, 820)
+        self._size_guard = ScreenChangeSizeGuard(self)
+        # An explicit position: Qt's default one is scaled for the monitor the cursor is on, so the
+        # window opened 1.25x too big when that monitor had 125% scaling and the primary 100%
+        area = QGuiApplication.primaryScreen().availableGeometry()
+        self.move(
+            area.x() + max(0, (area.width() - self.width()) // 2),
+            area.y() + max(0, (area.height() - self.height()) // 2),
+        )
 
         self._hydrating = True
         self._settings_store = SettingsStore(settings_path)
@@ -1138,8 +1148,9 @@ class MacrocorderWindow(QWidget):
         if is_window_valid(self._target_hwnd):
             dialog.set_auto_exe_path(get_window_exe_path(self._target_hwnd))
         if not dialog.isVisible():
+            dialog.fit_height()
+            dialog.move(self.frameGeometry().center() - dialog.rect().center())  # before show(): see __init__
             dialog.show()
-            dialog.move(self.frameGeometry().center() - dialog.rect().center())
         dialog.raise_()
         dialog.activateWindow()
 
@@ -1876,8 +1887,16 @@ class MacrocorderWindow(QWidget):
         p.setPen(QPen(QColor(self._theme.border), 1.25))
         p.drawRoundedRect(rect, self.WINDOW_RADIUS, self.WINDOW_RADIUS)
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._size_guard.attach()
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton and event.position().y() <= 54:
+            if start_system_move(self):
+                self._drag_offset = None
+                event.accept()
+                return
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
         super().mousePressEvent(event)
 

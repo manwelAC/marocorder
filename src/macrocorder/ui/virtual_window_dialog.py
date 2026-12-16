@@ -21,6 +21,7 @@ from macrocorder.ui.widgets import (
     IOSToggleSwitch,
     TrafficLightDot,
 )
+from macrocorder.ui.window_drag import ScreenChangeSizeGuard, start_system_move
 
 PROFILE_HINT = (
     "Starts the app with its AppData and Temp folders redirected to the chosen slot. Best effort: many apps "
@@ -116,6 +117,7 @@ class VirtualWindowDialog(QWidget):
         self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setFixedWidth(self.WIDTH)
+        self._size_guard = ScreenChangeSizeGuard(self)
         self._theme = theme
         self._drag_offset: QPoint | None = None
         self._auto_path = ""
@@ -235,7 +237,7 @@ class VirtualWindowDialog(QWidget):
 
     def _sync_follow_text(self) -> None:
         self.follow_status.setText(FOLLOW_ON_TEXT if self.sw_follow_host.isChecked() else FOLLOW_OFF_TEXT)
-        self._fit()
+        self.fit_height()
 
     # --- State from the main window -----------------------------------------
     def set_auto_exe_path(self, path: str | None) -> None:
@@ -249,7 +251,7 @@ class VirtualWindowDialog(QWidget):
         self.launch_status.setText(text)
         self._busy = busy
         self._sync_enabled()
-        self._fit()
+        self.fit_height()
 
     def set_locked(self, locked: bool) -> None:
         """Playback has fixed windows, so nothing may be launched until it stops."""
@@ -291,9 +293,9 @@ class VirtualWindowDialog(QWidget):
 
     def show_sandbox_text(self, text: str) -> None:
         self.sandbox_status.setText(text)
-        self._fit()
+        self.fit_height()
 
-    def _fit(self) -> None:
+    def fit_height(self) -> None:
         """Match the height to the wrapped texts (nested layouts don't pass it up on their own)."""
         for lbl in self._wrapped:
             lbl.ensurePolished()
@@ -323,7 +325,8 @@ class VirtualWindowDialog(QWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        self._fit()
+        self.fit_height()
+        self._size_guard.attach()
 
     def paintEvent(self, event) -> None:
         p = QPainter(self)
@@ -335,6 +338,10 @@ class VirtualWindowDialog(QWidget):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton and event.position().y() <= 40:
+            if start_system_move(self):
+                self._drag_offset = None
+                event.accept()
+                return
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
         super().mousePressEvent(event)
 

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
 
 from macrocorder.ui import icons
 from macrocorder.ui.themes import ThemePalette
+from macrocorder.ui.window_drag import start_system_move
 
 
 class FloatingHUD(QWidget):
@@ -119,6 +120,10 @@ class FloatingHUD(QWidget):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            if start_system_move(self):
+                self._drag_offset = None
+                event.accept()
+                return
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
         super().mousePressEvent(event)
 

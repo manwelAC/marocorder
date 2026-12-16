@@ -13,7 +13,7 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QMouseEvent, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -35,7 +35,6 @@ class IOSCard(QFrame):
         self._radius = radius
         self._bg = QColor("#2B2D31")
         self._border = QColor("#3F4147")
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
     def apply_theme(self, theme: ThemePalette) -> None:
         self._bg = QColor(theme.card_bg)
@@ -183,6 +182,21 @@ class IOSSegmentedControl(QWidget):
         self.update()
 
     sliderIndex = Property(float, _get_slider_index, _set_slider_index)
+
+    def _width_for(self, label_padding: int) -> int:
+        """Width of equal segments that fit the widest label, as painted in its active weight."""
+        font = QFont(self.font())
+        font.setPointSize(9)
+        font.setWeight(QFont.Weight.DemiBold)
+        metrics = QFontMetrics(font)
+        widest = max((metrics.horizontalAdvance(label) for label in self._items), default=0)
+        return 6 + len(self._items) * (widest + label_padding)
+
+    def sizeHint(self) -> QSize:
+        return QSize(self._width_for(16), self.height())
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(self._width_for(4), self.height())
 
     def currentIndex(self) -> int:
         return self._index
