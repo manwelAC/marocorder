@@ -387,13 +387,81 @@ def test_ghost_shield_lifecycle(app: QApplication, desk: FakeDesktop, placed: li
     ctl.sync()
     assert ctl.shielded_hwnds() == (A, B)
 
-    ctl.set_suspended(True)
-    assert ctl.shielded_hwnds() == () and ctl.is_active
-    ctl.set_suspended(False)
-    assert ctl.shielded_hwnds() == (A, B)
-
     ctl.stop()
     assert not ctl.is_active and ctl.shielded_hwnds() == ()
+
+
+def test_user32_signatures_are_declared() -> None:
+    # Undeclared functions return a C int, so a returned HWND could compare unequal to its own handle
+    hwnd = w.wintypes.HWND
+    assert w._user32.GetWindow.restype is hwnd
+    assert w._user32.GetWindow.argtypes[0] is hwnd
+    assert w._user32.SetWindowPos.argtypes[:2] == (hwnd, hwnd)
+    for name in ("GetWindowLongW", "SetWindowLongW", "IsWindowVisible", "GetWindowRect"):
+        assert getattr(w._user32, name).argtypes[0] is hwnd
+
+
+class FakeZOrder(FakeDesktop):
+    """Adds a top-to-bottom Z-order with one shield and counts every SetWindowPos."""
+
+    SHIELD = 0xFFFF_F0F0  # above 2**31: breaks comparisons against a signed 32-bit handle
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.z = [self.SHIELD, C, A, B]
+        self.shield_rect = (0, 0, 1, 1)
+        self.set_pos: list[int] = []  # flags
+
+    def IsWindowVisible(self, _h):
+        return 1
+
+    def GetWindowLongW(self, _h, _i):
+        return 0
+
+    def GetWindowRect(self, _h, ref):
+        left, top, width, height = self.shield_rect
+        r = ref._obj
+        r.left, r.top, r.right, r.bottom = left, top, left + width, top + height
+        return 1
+
+    def GetWindow(self, h, cmd):
+        assert cmd == w.GW_HWNDPREV
+        i = self.z.index(_int_handle(h))
+        return self.z[i - 1] if i else None
+
+    def SetWindowPos(self, h, after, x, y, cx, cy, flags):
+        assert _int_handle(h) == self.SHIELD and flags & w.SWP_NOACTIVATE
+        self.set_pos.append(flags)
+        if not flags & w.SWP_NOMOVE:
+            self.shield_rect = (x, y, cx, cy)
+        if not flags & w.SWP_NOZORDER:
+            self.z.remove(self.SHIELD)
+            self.z.insert(self.z.index(_int_handle(after)) + 1 if _int_handle(after) else 0, self.SHIELD)
+        return 1
+
+
+def test_place_window_over_client_only_restacks_when_needed(monkeypatch) -> None:
+    fake = FakeZOrder()
+    monkeypatch.setattr(w, "_user32", fake)
+    monkeypatch.setattr(w, "_DPI_CONTEXT_FUNCS_AVAILABLE", False)
+
+    assert w.place_window_over_client(fake.SHIELD, A)
+    assert fake.z == [C, fake.SHIELD, A, B] and fake.shield_rect == fake.rects[A]
+    assert len(fake.set_pos) == 2  # one resize, one restack
+
+    fake.set_pos.clear()
+    for _ in range(5):
+        assert w.place_window_over_client(fake.SHIELD, A)
+    assert fake.set_pos == []  # already in place: untouched
+
+    fake.z = [A, C, fake.SHIELD, B]  # the target was raised to the very top
+    assert w.place_window_over_client(fake.SHIELD, A)
+    assert fake.z[:2] == [fake.SHIELD, A] and len(fake.set_pos) == 1
+
+    fake.rects[A] = (5, 6, 70, 80)  # moved only: no restack
+    assert w.place_window_over_client(fake.SHIELD, A)
+    assert fake.shield_rect == (5, 6, 70, 80)
+    assert len(fake.set_pos) == 2 and fake.set_pos[-1] & w.SWP_NOZORDER
 
 
 def test_make_input_shield_styles(monkeypatch) -> None:
@@ -473,10 +541,20 @@ def test_follower_picker_labels_duplicates_and_clearing(app: QApplication, windo
     assert not window.add_follower_btn.isVisible()
 
 
-def test_recorded_events_get_relative_coords(window, monkeypatch) -> None:
+def test_recorded_events_get_relative_coords_off_the_hook_thread(app: QApplication, window, monkeypatch) -> None:
+    real_rect, callers = mw.get_client_rect_screen, set()
+    monkeypatch.setattr(
+        mw, "get_client_rect_screen", lambda h: (callers.add(threading.get_ident()), real_rect(h))[1]
+    )
+
     def captured(x: int, y: int) -> MacroEvent:
         ev = _ev(EventType.MOUSE_DOWN, x=x, y=y, button="left")
-        window._bg_on_event(ev)
+        listener = threading.Thread(target=window._bg_on_event, args=(ev,))
+        listener.start()
+        listener.join()
+        assert ev.rel_x is None  # the listener thread only hands the event over
+        app.processEvents()
+        assert window._current_recording.events[-1] is ev
         return ev
 
     assert captured(300, 350).rel_x is None  # no target picked
@@ -486,6 +564,7 @@ def test_recorded_events_get_relative_coords(window, monkeypatch) -> None:
     assert captured(99, 350).rel_x is None  # outside the client area
     monkeypatch.setattr(mw, "get_root_window_at_point", lambda _x, _y: B)
     assert captured(300, 350).rel_x is None  # another window covers the target there
+    assert callers == {threading.get_ident()}
 
 
 def test_ghost_playback_fills_a_copy_and_shields_targets(app: QApplication, window, desk: FakeDesktop) -> None:
@@ -516,6 +595,34 @@ def test_ghost_playback_fills_a_copy_and_shields_targets(app: QApplication, wind
     assert [lp for _m, lp in desk.to(A, w.WM_LBUTTONDOWN)] == [w.make_lparam(200, 300), w.make_lparam(-95, 300)]
     assert [lp for _m, lp in desk.to(B, w.WM_LBUTTONDOWN)] == [w.make_lparam(100, 150)]
     assert len(desk.to(A, w.WM_LBUTTONUP)) == 2
+
+
+def test_target_controls_are_locked_during_playback(app: QApplication, window, monkeypatch) -> None:
+    _pick(window, A, "Growtopia")
+    _pick(window, B, "Second", follower=True)
+    menu = window._build_follower_menu()  # opened just before playback starts by hotkey
+    window._start_follower_pick()
+    assert window._window_picker.isVisible()
+    window._current_recording = MacroRecording(events=_click(0.0, 0.5, 0.5, hold=2.0))
+    buttons = (window.pick_window_btn, window.add_follower_btn)
+    assert all(b.isEnabled() for b in buttons)
+
+    window.toggle_play()
+    assert not window._window_picker.isVisible()
+    assert not any(b.isEnabled() for b in buttons)
+    for action in menu.actions():
+        action.trigger()
+    _pick(window, C, "Third")
+    _pick(window, C, "Third", follower=True)
+    window._start_window_pick()
+    assert not window._window_picker.isVisible()
+    assert (window._target_hwnd, window._follower_hwnds) == (A, [B])
+
+    window.toggle_play()
+    app.processEvents()
+    assert all(b.isEnabled() for b in buttons)
+    window._clear_followers()
+    assert window._follower_hwnds == []
 
 
 def test_ghost_shield_can_be_disabled(app: QApplication, window) -> None:
@@ -557,10 +664,25 @@ def test_pins_get_relative_coords_until_dragged(app: QApplication, window) -> No
     _pick(window, C, "Other")  # the pin is outside C
     assert rel() == (None, None)
 
-    # A saved relative position wins over the pin's old screen position ...
-    window._target_overlay.load_targets([ClickTarget(x=300, y=350, rel_x=0.9, rel_y=0.9)])
+    # A saved relative position wins over the pin's old screen position: the pin is drawn where
+    # Ghost BG will click, both when a target is already known and when it is picked later ...
+    def pin_pos() -> tuple[int, int]:
+        tgt = window._target_overlay.targets[0]
+        ev = window._current_recording.events[0]
+        assert (ev.x, ev.y) == (tgt.x, tgt.y)
+        return (tgt.x, tgt.y)
+
+    saved = ClickTarget(x=300, y=350, rel_x=0.9, rel_y=0.9)
+    window._target_overlay.load_targets([saved])
+    assert pin_pos() == (300, 350)  # no window given: old screen position
+    window._target_overlay.load_targets([saved], C)
+    assert pin_pos() == (1440, 1780)
     _pick(window, A, "Growtopia")
+    assert pin_pos() == (820, 590)
+    center = window._target_overlay._pins[0].logical_center()
+    assert abs(center.x() - 820) <= 1 and abs(center.y() - 590) <= 1  # offscreen: scale 1
     assert rel() == (0.9, 0.9)
+    assert saved.x == 300
     # ... until the user drags the pin somewhere else
     pin = window._target_overlay._pins[0]
     start = QPointF(pin.frameGeometry().center())

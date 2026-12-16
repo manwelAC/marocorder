@@ -25,7 +25,11 @@ from PySide6.QtWidgets import (
 )
 
 from macrocorder.core.models import ClickTarget
-from macrocorder.core.win32_input import get_window_center_physical, set_window_click_through
+from macrocorder.core.win32_input import (
+    get_window_center_physical,
+    normalized_client_to_screen,
+    set_window_click_through,
+)
 from macrocorder.ui import icons
 from macrocorder.ui.themes import ThemePalette, build_menu_stylesheet
 
@@ -592,7 +596,8 @@ class TargetOverlayController(QObject):
             pin.sync_target_from_window()
         self._refresh_all()
 
-    def load_targets(self, targets: list[ClickTarget]) -> None:
+    def load_targets(self, targets: list[ClickTarget], target_hwnd: int | None = None) -> None:
+        """Replace all pins; window-relative ones are placed over `target_hwnd` when it is usable."""
         self.clear_targets(emit=False)
         for t in targets:
             copy_t = replace(t)
@@ -600,7 +605,18 @@ class TargetOverlayController(QObject):
             pin.move_center_to_physical(copy_t.x, copy_t.y)
             if self._pins_visible:
                 pin.show()
+        self.align_to_window(target_hwnd)
         self._refresh_all()
+
+    def align_to_window(self, target_hwnd: int | None) -> None:
+        """Move pins with a saved window-relative position to where Ghost BG will click."""
+        for pin in self._pins:
+            if pin.target.rel_x is None or pin.target.rel_y is None:
+                continue
+            point = normalized_client_to_screen(target_hwnd, pin.target.rel_x, pin.target.rel_y)
+            if point is not None:
+                pin.move_center_to_physical(*point)
+        self._update_path_lines()
 
     def _create_pin(self, target: ClickTarget) -> TargetPinWidget:
         idx = len(self._pins)

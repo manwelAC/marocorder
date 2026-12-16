@@ -247,6 +247,27 @@ if IS_WINDOWS:
     _user32.ClientToScreen.restype = wintypes.BOOL
     _user32.GetClientRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
     _user32.GetClientRect.restype = wintypes.BOOL
+    _user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+    _user32.GetWindowRect.restype = wintypes.BOOL
+    _user32.GetWindow.argtypes = (wintypes.HWND, wintypes.UINT)
+    _user32.GetWindow.restype = wintypes.HWND
+    _user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+    _user32.IsWindowVisible.restype = wintypes.BOOL
+    # Only used for GWL_EXSTYLE, which is 32 bits wide on 64-bit Windows as well
+    _user32.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
+    _user32.GetWindowLongW.restype = wintypes.LONG
+    _user32.SetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int, wintypes.LONG)
+    _user32.SetWindowLongW.restype = wintypes.LONG
+    _user32.SetWindowPos.argtypes = (
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    )
+    _user32.SetWindowPos.restype = wintypes.BOOL
     _user32.ChildWindowFromPointEx.argtypes = (wintypes.HWND, wintypes.POINT, wintypes.UINT)
     _user32.ChildWindowFromPointEx.restype = wintypes.HWND
     _user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
@@ -321,14 +342,12 @@ def set_window_click_through(hwnd: int, click_through: bool) -> None:
     if not IS_WINDOWS or not hwnd:
         return
     try:
-        get_fn = getattr(_user32, "GetWindowLongPtrW", _user32.GetWindowLongW)
-        set_fn = getattr(_user32, "SetWindowLongPtrW", _user32.SetWindowLongW)
-        style = int(get_fn(wintypes.HWND(hwnd), GWL_EXSTYLE))
+        style = int(_user32.GetWindowLongW(wintypes.HWND(hwnd), GWL_EXSTYLE))
         if click_through:
             style |= WS_EX_LAYERED | WS_EX_TRANSPARENT
         else:
             style &= ~WS_EX_TRANSPARENT
-        set_fn(wintypes.HWND(hwnd), GWL_EXSTYLE, style)
+        _user32.SetWindowLongW(wintypes.HWND(hwnd), GWL_EXSTYLE, style)
         _user32.SetWindowPos(
             wintypes.HWND(hwnd),
             0,

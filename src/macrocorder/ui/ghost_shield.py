@@ -34,9 +34,10 @@ class _ShieldWidget(QWidget):
 class GhostShieldController(QObject):
     """Shows one shield per active Ghost BG target and keeps it glued to that window.
 
+    It blocks the mouse only: keys typed while a target is in the foreground still reach it.
     Shields are separate top-level windows of this process, never children of the target, so
     posted macro input (resolve_child_at_point) is unaffected. They do cover the target for
-    WindowFromPoint: suspend them while the user picks a window.
+    WindowFromPoint, so windows can only be picked while no playback is running.
     """
 
     SYNC_INTERVAL_MS = 100
@@ -44,7 +45,6 @@ class GhostShieldController(QObject):
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._shields: dict[int, _ShieldWidget] = {}  # target hwnd -> shield
-        self._suspended = False
         self._timer = QTimer(self)
         self._timer.setInterval(self.SYNC_INTERVAL_MS)
         self._timer.timeout.connect(self.sync)
@@ -70,17 +70,12 @@ class GhostShieldController(QObject):
             self._discard(shield)
         self._shields.clear()
 
-    def set_suspended(self, suspended: bool) -> None:
-        """Temporarily hide every shield (e.g. while Pick Window hit-tests the desktop)."""
-        self._suspended = suspended
-        self.sync()
-
     def sync(self) -> None:
         for hwnd in list(self._shields):
             shield = self._shields[hwnd]
             if not is_window_valid(hwnd):
                 self._discard(self._shields.pop(hwnd))  # closed for good; HWNDs can be reused
-            elif self._suspended or not place_window_over_client(int(shield.winId()), hwnd):
+            elif not place_window_over_client(int(shield.winId()), hwnd):
                 shield.hide()
             elif not shield.isVisible():
                 shield.show()

@@ -10,7 +10,7 @@ An **iOS-styled, Discord-themed** Windows desktop macro recorder and auto-clicke
   - Click **Play** (or press `F7`) → executes your recorded macro via native Win32 `SendInput` with Per-Monitor V2 DPI awareness (no coordinate drift on 125%/150% Windows scaling).
 - **Speed Control**: Quick iOS presets (`0.5×`, `1×`, `1.5×`, `2×`, `4×`) plus a fine-tuning slider from `0.2×` up to `10.0×`.
 - **Looping**: Choose **Once**, **Repeat (N times)**, or **∞ Infinite**, with configurable millisecond delay between loops.
-- **Ghost BG Followers**: In **Ghost BG** mode pick a main window, then **+ Follower** to mirror the macro onto more windows at the same relative positions (right-click **+ Follower** to remove them). While playing, an invisible **Ghost Shield** keeps your own clicks off the target windows (set `"ghost_shield": false` in `settings.json` to turn it off).
+- **Ghost BG Followers**: In **Ghost BG** mode pick a main window, then **+ Follower** to mirror the macro onto more windows at the same relative positions (right-click **+ Follower** to remove them). While playing, an invisible **Ghost Shield** keeps your own mouse clicks off the target windows; it does not block the keyboard, so keys you type while a target is in the foreground still reach it (set `"ghost_shield": false` in `settings.json` to turn it off).
 - **Auto-Clicker Mode**: One-click **Strip Moves** removes intermediate cursor-move events so clicks/keys fire rapidly at exact target coordinates.
 - **iOS × Discord Desktop UI**:
   - Frameless rounded iOS window with traffic-light window dots (Close, Minimize, Always-on-Top Pin).

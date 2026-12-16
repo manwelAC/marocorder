@@ -91,7 +91,8 @@ PLAYBACK_MODE_TOOLTIPS = [
     "focus stay free.\n"
     "• Clicks inside the target follow it when it moves and scale when it is resized.\n"
     "• Follower windows mirror the macro at the same relative positions.\n"
-    "• Windows must stay open and not minimized; a shield blocks your own clicks on them.\n"
+    "• Windows must stay open and not minimized; a shield blocks your own mouse\n"
+    "  clicks on them (but not your keyboard).\n"
     "• Modifier shortcuts (Ctrl+C, Shift+click, ...) usually don't work in the background.\n"
     "• Many games and DirectInput / raw-input apps ignore background input entirely.",
     "Snap-Back: each click moves the real cursor, clicks, then snaps the cursor back to where it "
@@ -964,13 +965,27 @@ class MacrocorderWindow(QWidget):
         clear.triggered.connect(self._clear_followers)
         return menu
 
+    def _targets_locked(self) -> bool:
+        """True (with a toast) during playback: its windows are fixed until it stops.
+
+        The buttons are disabled then, but a menu or picker may already have been open.
+        """
+        if self._player.is_playing:
+            self._show_toast("Stop playback to change target windows")
+            return True
+        return False
+
     def _remove_follower(self, hwnd: int) -> None:
+        if self._targets_locked():
+            return
         if hwnd in self._follower_hwnds:
             self._follower_hwnds.remove(hwnd)
             self._update_target_window_label()
             self._show_toast(f"Removed follower: {_truncate(self._follower_title(hwnd), 36)}")
 
     def _clear_followers(self) -> None:
+        if self._targets_locked():
+            return
         self._follower_hwnds = []
         self._update_target_window_label()
         self._show_toast("Cleared followers")
@@ -997,6 +1012,8 @@ class MacrocorderWindow(QWidget):
         self._open_window_picker(follower=True)
 
     def _open_window_picker(self, follower: bool) -> None:
+        if self._targets_locked():
+            return
         if self._window_picker is not None and self._window_picker.isVisible():
             self._window_picker.cancel()
             return
@@ -1005,18 +1022,13 @@ class MacrocorderWindow(QWidget):
                 self._theme, is_own_window=self._is_own_window
             )
             self._window_picker.picked.connect(self._on_window_picked)
-            self._window_picker.cancelled.connect(self._on_window_pick_cancelled)
+            self._window_picker.cancelled.connect(lambda: self._show_toast("Window pick cancelled"))
         self._picking_follower = follower
-        # Shields belong to this process and would be hit-tested instead of their targets
-        self._ghost_shield.set_suspended(True)
         self._window_picker.start()
 
-    def _on_window_pick_cancelled(self) -> None:
-        self._ghost_shield.set_suspended(False)
-        self._show_toast("Window pick cancelled")
-
     def _on_window_picked(self, hwnd: int, title: str) -> None:
-        self._ghost_shield.set_suspended(False)
+        if self._targets_locked():
+            return
         title = title or get_window_title(hwnd)
         if self._picking_follower:
             self._add_follower(hwnd, title)
@@ -1026,6 +1038,7 @@ class MacrocorderWindow(QWidget):
         self._target_hwnd = hwnd
         self._target_title = title
         self._update_target_window_label()
+        self._target_overlay.align_to_window(hwnd)
         # Pins placed before this pick were relative to the old window (or to none)
         rec = self._current_recording
         if rec.targets and self._target_overlay.targets and len(rec.events) == len(self._event_to_target_idx):
@@ -1128,6 +1141,9 @@ class MacrocorderWindow(QWidget):
             self._show_toast("Record or load a macro first")
             return
 
+        if self._window_picker is not None:
+            self._window_picker.cancel()  # no-op unless it is open
+
         if self._playback_mode == PlaybackMode.BACKGROUND:
             if not is_window_valid(self._target_hwnd):
                 had_target = self._target_hwnd is not None
@@ -1193,16 +1209,24 @@ class MacrocorderWindow(QWidget):
         return False
 
     def _bg_on_event(self, event: MacroEvent) -> None:
-        # Only when the target itself is under the pointer: another window covering it was
-        # the one being recorded, and that position means nothing relative to the target
+        # Runs on the pynput listener thread; for mouse events even inside the low-level hook
+        # callback. Time spent here delays input system-wide, so only hand the event over.
+        self._live_event_count += 1
+        self._signals.event_captured.emit(event, self._live_event_count - 1)
+
+    def _add_relative_coords(self, event: MacroEvent) -> None:
+        """Fill a just captured event's target-relative position (shared with the recorder's list).
+
+        Only when the target itself is under the pointer: another window covering it was the
+        one being recorded, and that position means nothing relative to the target.
+        """
         if self._target_hwnd and event.x is not None and event.y is not None:
             rel_x, rel_y = self._target_relative(event.x, event.y)
             if rel_x is not None and get_root_window_at_point(event.x, event.y) == self._target_hwnd:
                 event.rel_x, event.rel_y = rel_x, rel_y
-        self._live_event_count += 1
-        self._signals.event_captured.emit(event, self._live_event_count - 1)
 
     def _ui_on_event_captured(self, event: MacroEvent, idx: int) -> None:
+        self._add_relative_coords(event)
         self._current_recording.events.append(event)
         self.timeline_panel.append_live_event(event, idx)
         self._refresh_metrics()
@@ -1451,7 +1475,7 @@ class MacrocorderWindow(QWidget):
             self._current_recording = rec
             if rec.targets:
                 self.targets_panel.name_input.setText(rec.name)
-                self._target_overlay.load_targets(rec.targets)
+                self._target_overlay.load_targets(rec.targets, self._target_hwnd)
                 self.right_tabs.setCurrentIndex(1, animate=True, emit_signal=True)
                 self._show_toast(f"Loaded '{rec.name}' ({len(rec.targets)} targets)")
             else:
@@ -1487,6 +1511,8 @@ class MacrocorderWindow(QWidget):
         has_events = len(self._current_recording.events) > 0
         rec_hk = self._settings.hotkey_record
         play_hk = self._settings.hotkey_play
+        for btn in (self.pick_window_btn, self.add_follower_btn):
+            btn.setEnabled(not play)
 
         if rec:
             self.record_btn.setText(f" Stop · {rec_hk}")
