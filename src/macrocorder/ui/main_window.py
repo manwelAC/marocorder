@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QPoint, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QProgressBar,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QStackedWidget,
@@ -24,13 +27,25 @@ from macrocorder.core.models import (
     MacroEvent,
     MacroRecording,
     PlaybackConfig,
+    PlaybackMode,
     RecordConfig,
     targets_to_recording,
 )
-from macrocorder.core.player import MacroPlayer, PlaybackProgress
+from macrocorder.core.player import (
+    STOP_TARGET_CLOSED,
+    STOP_TARGET_MINIMIZED,
+    MacroPlayer,
+    PlaybackProgress,
+)
 from macrocorder.core.recorder import MacroRecorder
 from macrocorder.core.settings import AppSettings, SettingsStore
 from macrocorder.core.storage import MacroStorage
+from macrocorder.core.win32_input import (
+    get_window_process_id,
+    get_window_title,
+    is_window_minimized,
+    is_window_valid,
+)
 from macrocorder.ui import icons
 from macrocorder.ui.floating_hud import FloatingHUD
 from macrocorder.ui.settings_panel import SettingsPanel
@@ -38,6 +53,7 @@ from macrocorder.ui.target_overlay import TargetOverlayController
 from macrocorder.ui.targets_panel import TargetsPanel
 from macrocorder.ui.themes import THEME_ORDER, THEMES, ThemePalette, build_stylesheet
 from macrocorder.ui.timeline import LibraryPanel, TimelinePanel
+from macrocorder.ui.window_picker import WindowPickerOverlay
 from macrocorder.ui.widgets import (
     IOSCard,
     IOSPillButton,
@@ -51,6 +67,32 @@ from macrocorder.ui.widgets import IOSToggleSwitch
 
 SPEED_PRESETS = [0.5, 1.0, 1.5, 2.0, 4.0]
 SPEED_PRESET_LABELS = ["0.5×", "1×", "1.5×", "2×", "4×"]
+
+PLAYBACK_MODES = [PlaybackMode.STANDARD, PlaybackMode.BACKGROUND, PlaybackMode.SNAP_BACK]
+PLAYBACK_MODE_LABELS = ["Standard", "Ghost BG", "Snap-Back"]
+PLAYBACK_MODE_HINTS = [
+    "Real cursor replays the macro",
+    "Posts clicks to the picked window · cursor stays free",
+    "Clicks, then snaps your cursor back to where it was",
+]
+# Longer explanations shown as tooltips (the inline hint row only has room for one line)
+PLAYBACK_MODE_TOOLTIPS = [
+    "Standard: the real mouse cursor and keyboard replay the macro exactly as recorded.",
+    "Ghost BG: posts mouse/keyboard messages straight to the picked window; your cursor and "
+    "focus stay free.\n"
+    "• Clicks use the recorded screen positions, so don't move or resize the target window.\n"
+    "• The target must stay open and not minimized.\n"
+    "• Modifier shortcuts (Ctrl+C, Shift+click, ...) usually don't work in the background.\n"
+    "• Many games and DirectInput / raw-input apps ignore background input entirely.",
+    "Snap-Back: each click moves the real cursor, clicks, then snaps the cursor back to where it "
+    "was at the press.\n"
+    "• Clicks activate the target window, so keystrokes that follow go to that window.\n"
+    "• Drags are replayed while the button is held.",
+]
+
+
+def _truncate(text: str, limit: int = 30) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 def _format_clock(seconds: float) -> str:
@@ -67,6 +109,7 @@ class EngineSignals(QObject):
     play_state_changed = Signal(bool)
     play_progress = Signal(object)
     play_finished = Signal(bool)
+    play_target_lost = Signal(str)  # STOP_TARGET_* reason when Ghost BG aborts by itself
     hotkey_toggle_record = Signal()
     hotkey_toggle_play = Signal()
     hotkey_emergency_stop = Signal()
@@ -88,7 +131,7 @@ class MacrocorderWindow(QWidget):
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.resize(880, 750)
-        self.setMinimumSize(840, 730)
+        self.setMinimumSize(870, 730)
 
         self._hydrating = True
         self._settings_store = SettingsStore(settings_path)
@@ -105,6 +148,14 @@ class MacrocorderWindow(QWidget):
             self._loop_mode = LoopMode(self._settings.loop_mode)
         except ValueError:
             self._loop_mode = LoopMode.ONCE
+        try:
+            self._playback_mode = PlaybackMode(self._settings.playback_mode)
+        except ValueError:
+            self._playback_mode = PlaybackMode.STANDARD
+        # Ghost BG target window (HWNDs are per-session, so never persisted)
+        self._target_hwnd: int | None = None
+        self._target_title = ""
+        self._window_picker: WindowPickerOverlay | None = None
 
         self._storage = MacroStorage(macros_dir)
         self._signals = EngineSignals(self)
@@ -133,7 +184,7 @@ class MacrocorderWindow(QWidget):
         self._player = MacroPlayer(
             on_progress=lambda prog: self._signals.play_progress.emit(prog),
             on_state_change=lambda active: self._signals.play_state_changed.emit(active),
-            on_finished=lambda ok: self._signals.play_finished.emit(ok),
+            on_finished=self._bg_on_play_finished,
         )
 
         self._hotkeys: GlobalHotkeyManager | None = None
@@ -153,6 +204,7 @@ class MacrocorderWindow(QWidget):
         self._signals.play_state_changed.connect(self._ui_on_play_state)
         self._signals.play_progress.connect(self._ui_on_play_progress)
         self._signals.play_finished.connect(self._ui_on_play_finished)
+        self._signals.play_target_lost.connect(self._ui_on_play_target_lost)
         self._signals.hotkey_toggle_record.connect(self.toggle_record)
         self._signals.hotkey_toggle_play.connect(self.toggle_play)
         self._signals.hotkey_emergency_stop.connect(self._on_emergency_stop)
@@ -491,10 +543,101 @@ class MacrocorderWindow(QWidget):
         self.sw_keyboard.toggled.connect(self._on_option_toggled)
         self.sw_dynamic_island.toggled.connect(self._on_option_toggled)
 
-        layout.addWidget(IOSSettingRow("Mouse Movement", "Smooth 60Hz cursor path tracking", self.sw_mouse_move))
-        layout.addWidget(IOSSettingRow("Mouse Clicks & Scroll", "Left, right, middle buttons & wheel", self.sw_clicks_scroll))
-        layout.addWidget(IOSSettingRow("Keyboard Taps", "Full key press/release with Win32 VKs", self.sw_keyboard))
-        layout.addWidget(IOSSettingRow("Dynamic Island HUD", "Collapse to floating mini-pill while active", self.sw_dynamic_island))
+        # Compact 2x2 grid (hints live in tooltips) to leave room for the playback-mode section
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(2)
+        compact_rows = [
+            ("Mouse Moves", "Smooth 60Hz cursor path tracking", self.sw_mouse_move),
+            ("Clicks & Wheel", "Left, right, middle buttons & wheel", self.sw_clicks_scroll),
+            ("Keyboard", "Full key press/release with Win32 VKs", self.sw_keyboard),
+            ("Island HUD", "Collapse to floating mini-pill while active", self.sw_dynamic_island),
+        ]
+        for i, (title, hint, switch) in enumerate(compact_rows):
+            row = IOSSettingRow(title, "", switch)
+            row.setToolTip(hint)
+            grid.addWidget(row, i // 2, i % 2)
+        layout.addLayout(grid)
+
+        # --- Multitasking playback mode ---
+        self.opt_divider = QFrame()
+        self.opt_divider.setFixedHeight(1)
+        layout.addSpacing(2)
+        layout.addWidget(self.opt_divider)
+        layout.addSpacing(2)
+
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(10)
+        mode_title = QLabel("PLAYBACK MODE")
+        mode_title.setObjectName("SectionHeader")
+        self.mode_segment = IOSSegmentedControl(PLAYBACK_MODE_LABELS, selected_index=0, height=30)
+        self.mode_segment.currentIndexChanged.connect(self._on_playback_mode_changed)
+        mode_row.addWidget(mode_title)
+        mode_row.addWidget(self.mode_segment, 1)
+        layout.addLayout(mode_row)
+
+        # Shared row: mode hint (Standard / Snap-Back) or Ghost BG target window picker
+        mode_info = QWidget()
+        mode_info.setFixedHeight(30)
+        mi_lay = QHBoxLayout(mode_info)
+        mi_lay.setContentsMargins(2, 0, 2, 0)
+        mi_lay.setSpacing(8)
+        self.mode_hint_lbl = QLabel(PLAYBACK_MODE_HINTS[0])
+        self.mode_hint_lbl.setObjectName("RowHint")
+        self.mode_hint_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.target_window_row = QWidget()
+        tw_lay = QHBoxLayout(self.target_window_row)
+        tw_lay.setContentsMargins(0, 0, 0, 0)
+        tw_lay.setSpacing(8)
+        tw_cap = QLabel("Target")
+        tw_cap.setObjectName("RowTitle")
+        self.target_window_lbl = QLabel("No window picked")
+        self.target_window_lbl.setObjectName("MutedText")
+        self.target_window_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.pick_window_btn = IOSPillButton("Pick Window", variant="neutral", height=26, radius=13)
+        self.pick_window_btn.clicked.connect(self._start_window_pick)
+        tw_lay.addWidget(tw_cap)
+        tw_lay.addWidget(self.target_window_lbl, 1)
+        tw_lay.addWidget(self.pick_window_btn)
+        self.target_window_row.setVisible(False)
+        mi_lay.addWidget(self.mode_hint_lbl, 1)
+        mi_lay.addWidget(self.target_window_row, 1)
+        layout.addWidget(mode_info)
+
+        # Humanizer jitter row: toggle + +ms (delay only) + ±px (symmetric)
+        jitter_row = QHBoxLayout()
+        jitter_row.setContentsMargins(2, 2, 2, 0)
+        jitter_row.setSpacing(8)
+        jitter_title = QLabel("Humanizer Jitter")
+        jitter_title.setObjectName("RowTitle")
+        self.jitter_ms_spin = QSpinBox()
+        self.jitter_ms_spin.setRange(0, 1000)
+        self.jitter_ms_spin.setValue(25)
+        self.jitter_ms_spin.setPrefix("+")
+        self.jitter_ms_spin.setSuffix(" ms")
+        self.jitter_ms_spin.setFixedSize(80, 28)
+        self.jitter_ms_spin.setToolTip(
+            "Random extra delay (+0..N ms, never earlier) before each click / key press and "
+            "between loops. Releases keep the recorded hold time; delays don't accumulate."
+        )
+        self.jitter_ms_spin.valueChanged.connect(self._on_jitter_value_changed)
+        self.jitter_px_spin = QSpinBox()
+        self.jitter_px_spin.setRange(0, 50)
+        self.jitter_px_spin.setValue(3)
+        self.jitter_px_spin.setPrefix("±")
+        self.jitter_px_spin.setSuffix(" px")
+        self.jitter_px_spin.setFixedSize(68, 28)
+        self.jitter_px_spin.setToolTip("Random click offset per click (down + up share the same offset)")
+        self.jitter_px_spin.valueChanged.connect(self._on_jitter_value_changed)
+        self.sw_jitter = IOSToggleSwitch(checked=False, accent="blurple")
+        self.sw_jitter.toggled.connect(self._on_jitter_toggled)
+        jitter_row.addWidget(jitter_title)
+        jitter_row.addStretch(1)
+        jitter_row.addWidget(self.jitter_ms_spin)
+        jitter_row.addWidget(self.jitter_px_spin)
+        jitter_row.addWidget(self.sw_jitter)
+        layout.addLayout(jitter_row)
 
         return card
 
@@ -534,11 +677,16 @@ class MacrocorderWindow(QWidget):
         self._hud.apply_theme(theme)
         self._target_overlay.apply_theme(theme)
 
-        for seg in (self.theme_segment, self.speed_segment, self.loop_segment, self.right_tabs):
+        for seg in (self.theme_segment, self.speed_segment, self.loop_segment, self.right_tabs, self.mode_segment):
             seg.apply_theme(theme)
 
-        for sw in (self.sw_mouse_move, self.sw_clicks_scroll, self.sw_keyboard, self.sw_dynamic_island):
+        for sw in (self.sw_mouse_move, self.sw_clicks_scroll, self.sw_keyboard, self.sw_dynamic_island, self.sw_jitter):
             sw.apply_theme(theme)
+
+        self.pick_window_btn.apply_theme(theme)
+        self.opt_divider.setStyleSheet(f"background-color: {theme.border_subtle};")
+        if self._window_picker is not None:
+            self._window_picker.apply_theme(theme)
 
         self.record_btn.apply_theme(theme)
         self.play_btn.apply_theme(theme)
@@ -606,6 +754,21 @@ class MacrocorderWindow(QWidget):
         self.sw_keyboard.setChecked(s.record_keyboard, animate=False)
         self.sw_dynamic_island.setChecked(s.dynamic_island_hud, animate=False)
 
+        try:
+            self._playback_mode = PlaybackMode(s.playback_mode)
+        except ValueError:
+            self._playback_mode = PlaybackMode.STANDARD
+        self.mode_segment.setCurrentIndex(PLAYBACK_MODES.index(self._playback_mode), animate=False, emit_signal=False)
+        self._sync_playback_mode_ui()
+        self.jitter_ms_spin.blockSignals(True)
+        self.jitter_ms_spin.setValue(s.jitter_time_ms)
+        self.jitter_ms_spin.blockSignals(False)
+        self.jitter_px_spin.blockSignals(True)
+        self.jitter_px_spin.setValue(s.jitter_pos_px)
+        self.jitter_px_spin.blockSignals(False)
+        self.sw_jitter.setChecked(s.jitter_enabled, animate=False)
+        self._sync_jitter_ui()
+
         self.settings_panel.sync_from_settings(s)
 
     def _persist_settings(self) -> None:
@@ -620,6 +783,10 @@ class MacrocorderWindow(QWidget):
         self._settings.loop_mode = self._loop_mode.value
         self._settings.loop_count = self.loop_count_spin.value()
         self._settings.loop_delay_ms = self.loop_delay_spin.value()
+        self._settings.playback_mode = self._playback_mode.value
+        self._settings.jitter_enabled = self.sw_jitter.isChecked()
+        self._settings.jitter_time_ms = self.jitter_ms_spin.value()
+        self._settings.jitter_pos_px = self.jitter_px_spin.value()
         try:
             self._settings_store.save(self._settings)
         except Exception as exc:
@@ -674,6 +841,7 @@ class MacrocorderWindow(QWidget):
         self._hydrating = True
         self._settings = AppSettings()
         self._loop_mode = LoopMode.ONCE
+        self._playback_mode = PlaybackMode.STANDARD
         self._apply_loaded_settings_to_ui()
         self._hydrating = False
 
@@ -685,6 +853,79 @@ class MacrocorderWindow(QWidget):
 
     def _on_option_toggled(self, _checked: bool) -> None:
         self._persist_settings()
+
+    # ------------------------------------------------------------------
+    # Multitasking Playback Mode, Target Window Picker & Humanizer Jitter
+    # ------------------------------------------------------------------
+    def _on_playback_mode_changed(self, idx: int) -> None:
+        if 0 <= idx < len(PLAYBACK_MODES):
+            self._playback_mode = PLAYBACK_MODES[idx]
+            self._sync_playback_mode_ui()
+            self._persist_settings()
+            if self._playback_mode == PlaybackMode.BACKGROUND and not is_window_valid(self._target_hwnd):
+                self._show_toast("Ghost BG: pick a target window")
+
+    def _sync_playback_mode_ui(self) -> None:
+        idx = PLAYBACK_MODES.index(self._playback_mode)
+        is_ghost = self._playback_mode == PlaybackMode.BACKGROUND
+        self.mode_hint_lbl.setText(PLAYBACK_MODE_HINTS[idx])
+        self.mode_hint_lbl.setToolTip(PLAYBACK_MODE_TOOLTIPS[idx])
+        self.mode_hint_lbl.setVisible(not is_ghost)
+        self.target_window_row.setVisible(is_ghost)
+        self.target_window_row.setToolTip(PLAYBACK_MODE_TOOLTIPS[idx])
+        self.mode_segment.setToolTip(PLAYBACK_MODE_TOOLTIPS[idx])
+        self._update_target_window_label()
+
+    def _update_target_window_label(self) -> None:
+        if self._target_hwnd and is_window_valid(self._target_hwnd):
+            title = self._target_title or f"HWND 0x{self._target_hwnd:X}"
+            self.target_window_lbl.setText(_truncate(title))
+            self.target_window_lbl.setToolTip(f"{title}\nHWND 0x{self._target_hwnd:X}")
+        else:
+            self.target_window_lbl.setText("No window picked")
+            self.target_window_lbl.setToolTip("")
+
+    def _own_window_handles(self) -> set[int]:
+        handles = {int(self.winId())}
+        if self._hud.testAttribute(Qt.WidgetAttribute.WA_WState_Created):
+            handles.add(int(self._hud.winId()))
+        return handles
+
+    def _is_own_window(self, hwnd: int) -> bool:
+        """True for any window owned by this Macrocorder process (main window, HUD, overlays...)."""
+        if hwnd in self._own_window_handles():
+            return True
+        return get_window_process_id(hwnd) == os.getpid()
+
+    def _start_window_pick(self) -> None:
+        if self._window_picker is not None and self._window_picker.isVisible():
+            self._window_picker.cancel()
+            return
+        if self._window_picker is None:
+            self._window_picker = WindowPickerOverlay(
+                self._theme, is_own_window=self._is_own_window
+            )
+            self._window_picker.picked.connect(self._on_window_picked)
+            self._window_picker.cancelled.connect(lambda: self._show_toast("Window pick cancelled"))
+        self._window_picker.start()
+
+    def _on_window_picked(self, hwnd: int, title: str) -> None:
+        self._target_hwnd = hwnd
+        self._target_title = title or get_window_title(hwnd)
+        self._update_target_window_label()
+        self._show_toast(f"Ghost target: {_truncate(self._target_title or 'untitled window', 36)}")
+
+    def _on_jitter_toggled(self, _checked: bool) -> None:
+        self._sync_jitter_ui()
+        self._persist_settings()
+
+    def _on_jitter_value_changed(self, _value: int) -> None:
+        self._persist_settings()
+
+    def _sync_jitter_ui(self) -> None:
+        enabled = self.sw_jitter.isChecked()
+        self.jitter_ms_spin.setEnabled(enabled)
+        self.jitter_px_spin.setEnabled(enabled)
 
     # ------------------------------------------------------------------
     # Transport Actions (Record / Stop / Play / Emergency Stop)
@@ -725,6 +966,21 @@ class MacrocorderWindow(QWidget):
             self._show_toast("Record or load a macro first")
             return
 
+        if self._playback_mode == PlaybackMode.BACKGROUND:
+            if not is_window_valid(self._target_hwnd):
+                had_target = self._target_hwnd is not None
+                self._target_hwnd = None
+                self._update_target_window_label()
+                self._show_toast(
+                    "Ghost BG target window was closed — pick it again"
+                    if had_target
+                    else "Ghost BG needs a target window — click Pick Window"
+                )
+                return
+            if is_window_minimized(self._target_hwnd):
+                self._show_toast("Ghost BG target is minimized — restore it, then play")
+                return
+
         # Make target pins click-through BEFORE starting playback so target #1 never intercepts click #1
         has_targets = bool(self._target_overlay.targets)
         if has_targets:
@@ -736,6 +992,10 @@ class MacrocorderWindow(QWidget):
             loop_count=self.loop_count_spin.value(),
             loop_delay_ms=self.loop_delay_spin.value(),
             start_delay_ms=30 if has_targets else 0,
+            playback_mode=self._playback_mode,
+            target_hwnd=self._target_hwnd if self._playback_mode == PlaybackMode.BACKGROUND else None,
+            jitter_time_ms=self.jitter_ms_spin.value() if self.sw_jitter.isChecked() else 0,
+            jitter_pos_px=self.jitter_px_spin.value() if self.sw_jitter.isChecked() else 0,
         )
         self.progress_bar.setValue(0)
         if not self._player.play(self._current_recording, cfg) and has_targets:
@@ -814,6 +1074,22 @@ class MacrocorderWindow(QWidget):
         self.timeline_panel.highlight_event_index(prog.event_index)
         if 0 <= prog.event_index < len(self._event_to_target_idx):
             self._target_overlay.highlight_active_target(self._event_to_target_idx[prog.event_index])
+
+    def _bg_on_play_finished(self, completed_normally: bool) -> None:
+        """Playback thread: forward the finish (and any Ghost BG abort reason) to the UI thread."""
+        self._signals.play_finished.emit(completed_normally)
+        reason = self._player.stop_reason
+        if reason is not None:
+            self._signals.play_target_lost.emit(reason)
+
+    def _ui_on_play_target_lost(self, reason: str) -> None:
+        if reason == STOP_TARGET_CLOSED:
+            self._target_hwnd = None
+            self._target_title = ""
+            self._update_target_window_label()
+            self._show_toast("Ghost BG stopped: target window was closed — pick it again")
+        elif reason == STOP_TARGET_MINIMIZED:
+            self._show_toast("Ghost BG stopped: target window was minimized")
 
     def _ui_on_play_finished(self, completed_normally: bool) -> None:
         if completed_normally:
@@ -1100,4 +1376,7 @@ class MacrocorderWindow(QWidget):
             self._hotkeys.stop()
         self._hud.dismiss()
         self._target_overlay.dismiss_all()
+        if self._window_picker is not None:
+            self._window_picker.hide()
+            self._window_picker.deleteLater()
         super().closeEvent(event)
