@@ -140,7 +140,9 @@ def checkout_exe(tmp_path: Path) -> Path:
     (root / ".git").mkdir()
     (root / ".env").write_text("SECRET=1")
     exe = root / "dist" / "Macrocorder.exe"
-    exe.write_bytes(b"")
+    exe.write_bytes(b"v1")
+    (root / "dist" / "macros").mkdir()  # created by running the exe from dist
+    (root / "dist" / "macros" / "private.json").write_text("{}")
     return exe
 
 
@@ -156,14 +158,17 @@ def test_wsb_maps_only_exe_and_sync_folder_read_only(
     assert result == vw.SandboxResult(True, local / "Macrocorder" / "macrocorder_virtual_windows.wsb")
     assert [p.args for p in popen] == [[str(sandbox_exe), str(result.wsb_path)]]
     raw = result.wsb_path.read_text(encoding="utf-8")
-    assert "R&amp;D" in raw
+    assert "macros &amp; more" in raw and "R&amp;D" not in raw
     root = ET.fromstring(raw)
     assert root.tag == "Configuration"
     folders = [{c.tag: c.text for c in f} for f in root.findall("MappedFolders/MappedFolder")]
-    assert folders == [  # neither the repository nor the macros library
-        {"HostFolder": str(checkout_exe.parent), "SandboxFolder": vw.SANDBOX_APP_DIR, "ReadOnly": "true"},
+    staged = local / "Macrocorder" / "SandboxApp"
+    assert folders == [  # neither the repository, dist nor the macros library
+        {"HostFolder": str(staged), "SandboxFolder": vw.SANDBOX_APP_DIR, "ReadOnly": "true"},
         {"HostFolder": str(sync), "SandboxFolder": vw.SANDBOX_SYNC_DIR, "ReadOnly": "true"},
     ]
+    assert [p.name for p in staged.iterdir()] == ["Macrocorder.exe"]
+    assert (staged / "Macrocorder.exe").read_bytes() == b"v1"
     assert sync.is_dir()
     command = root.findtext("LogonCommand/Command")
     assert rf'"{vw.SANDBOX_APP_DIR}\Macrocorder.exe" --follower-sync' in command
@@ -210,8 +215,30 @@ def test_sandbox_needs_a_current_exe(local: Path, popen, checkout_exe: Path, tmp
     result = vw.launch_windows_sandbox_wsb(tmp_path / "sync", checkout_exe)
     assert "build_exe.ps1 first" in result.app_problem and result == vw.SandboxResult(False, None, None, result.app_problem)
     assert popen == []
-    # A source checkout never offers anything but its dist folder
     assert vw.resolve_sandbox_exe() == Path(vw.__file__).resolve().parents[3] / "dist" / "Macrocorder.exe"
+
+
+def test_staged_exe_is_refreshed_only_when_the_build_changed(checkout_exe: Path, tmp_path: Path, monkeypatch) -> None:
+    copies = []
+    copy2 = vw.shutil.copy2
+    monkeypatch.setattr(vw.shutil, "copy2", lambda src, dst: copies.append(src) or copy2(src, dst))
+    out = tmp_path / "out"
+    out.mkdir()
+    staged = vw.stage_sandbox_exe(checkout_exe, out)
+    assert vw.stage_sandbox_exe(checkout_exe, out) == staged and len(copies) == 1
+
+    checkout_exe.write_bytes(b"v2")  # same size, newer
+    newer = staged.stat().st_mtime + 10
+    os.utime(checkout_exe, (newer, newer))
+    vw.stage_sandbox_exe(checkout_exe, out)
+    assert staged.read_bytes() == b"v2" and len(copies) == 2
+
+    # In use by a running sandbox: reported as an error, the old copy stays intact
+    os.utime(checkout_exe, (newer + 10, newer + 10))
+    with staged.open("rb"), pytest.raises(OSError):
+        vw.stage_sandbox_exe(checkout_exe, out)
+    assert staged.read_bytes() == b"v2"
+    assert [p.name for p in out.iterdir()] == ["SandboxApp"]  # no temp files
 
 
 def test_find_process_windows_survives_errors(monkeypatch) -> None:

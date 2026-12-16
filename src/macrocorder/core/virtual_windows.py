@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -43,6 +44,7 @@ SYNC_HOST_TIMEOUT_SEC = 5.0  # followers stop when host_ts was not renewed for t
 # interval is seen (and started) by followers
 SYNC_FINISH_GRACE_MS = 500
 
+SANDBOX_STAGE_DIR_NAME = "SandboxApp"  # host folder that holds only the copied exe
 WSB_FILE_NAME = "macrocorder_virtual_windows.wsb"
 ENABLER_FILE_NAME = "enable_windows_sandbox_win11_home.bat"
 SANDBOX_APP_DIR = r"C:\Macrocorder\App"
@@ -154,10 +156,33 @@ def sandbox_exe_problem(exe: Path) -> str | None:
     return None
 
 
+def stage_sandbox_exe(exe: Path, output_dir: Path) -> Path:
+    """Copy `exe` into a folder of its own, unless the copy there is current, and return it.
+
+    Mapping dist\\ itself would also show the sandbox everything next to the exe, such as the
+    macros folder that the exe creates when it runs there. The build is one-file, so the exe is
+    all it needs.
+    """
+    staged = output_dir / SANDBOX_STAGE_DIR_NAME / "Macrocorder.exe"
+    source = exe.stat()
+    if staged.is_file():
+        copy = staged.stat()
+        if (copy.st_size, copy.st_mtime_ns) == (source.st_size, source.st_mtime_ns):
+            return staged
+    staged.parent.mkdir(parents=True, exist_ok=True)
+    tmp = output_dir / f"{SANDBOX_STAGE_DIR_NAME}.{os.getpid()}.tmp"
+    try:
+        shutil.copy2(exe, tmp)  # keeps the modification time, which marks the copy as current
+        os.replace(tmp, staged)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return staged
+
+
 def build_wsb_xml(exe: Path | str, sync_dir: Path | str) -> str:
     """Windows Sandbox configuration that starts Macrocorder as a follower of this host.
 
-    Only the folder of the exe and the sync folder are visible in there, both read-only.
+    The folder of `exe` and the sync folder are visible in there, both read-only.
     """
     exe = Path(exe)
     root = ET.Element("Configuration")
@@ -263,7 +288,7 @@ def launch_windows_sandbox_wsb(
     problem = sandbox_exe_problem(exe)
     if problem is None:
         sync_dir.mkdir(parents=True, exist_ok=True)  # a missing folder keeps the sandbox from starting
-        wsb_path.write_text(build_wsb_xml(exe, sync_dir), encoding="utf-8")
+        wsb_path.write_text(build_wsb_xml(stage_sandbox_exe(exe, output), sync_dir), encoding="utf-8")
     else:
         wsb_path.unlink(missing_ok=True)  # an older file would start an unusable sandbox
         wsb_path = None
