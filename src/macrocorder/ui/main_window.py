@@ -125,6 +125,8 @@ PLAYBACK_MODE_TOOLTIPS = [
 
 AUTO_TARGET_POLL_MS = 500
 AUTO_TARGET_TIMEOUT_SEC = 60.0
+AUTO_TARGET_MIN_SIZE = (200, 150)  # client area in pixels; smaller ones are splash or helper windows
+AUTO_TARGET_SETTLE_SEC = 5.0  # a launcher may come first: a larger window still replaces it for this long
 
 
 def _truncate(text: str, limit: int = 30) -> str:
@@ -241,7 +243,9 @@ class MacrocorderWindow(QWidget):
         self._sync_finish_timer.timeout.connect(lambda: self._publish_host_stop(completed=True))
         # --auto-target-exe: waits for the first window of that program
         self._auto_target_exe = (auto_target_exe or "").strip()
-        self._auto_target_seen: list[int] = []  # matching windows at the previous poll
+        self._auto_target_seen: set[int] = set()  # matching windows at the previous poll
+        self._auto_target_hwnd: int | None = None  # picked, but may still be replaced
+        self._auto_target_area = 0
         self._auto_target_deadline = 0.0
         self._auto_target_timer = QTimer(self)
         self._auto_target_timer.setInterval(AUTO_TARGET_POLL_MS)
@@ -1120,10 +1124,10 @@ class MacrocorderWindow(QWidget):
         if self._targets_locked():
             return
         title = title or get_window_title(hwnd)
+        self._auto_target_timer.stop()  # the user's own choice wins
         if self._picking_follower:
             self._add_follower(hwnd, title)
             return
-        self._auto_target_timer.stop()  # the user's own choice wins
         self._set_target(hwnd, title)
 
     def _set_target(self, hwnd: int, title: str) -> None:
@@ -1142,26 +1146,48 @@ class MacrocorderWindow(QWidget):
         self._show_toast(f"Ghost target: {_truncate(self._target_title or 'untitled window', 36)}")
 
     def _poll_auto_target(self) -> None:
-        """Pick the window of --auto-target-exe once it was there at two polls in a row."""
+        """Pick the window of --auto-target-exe once it was there at two polls in a row.
+
+        A larger window of the same process may replace it for a few seconds. When it closes
+        within that time (an updater that restarts the program, for example), the search goes on.
+        """
+        now = time.monotonic()
         if self._player.is_playing:
-            self._auto_target_seen = []
+            self._auto_target_seen = set()
             return  # target windows are fixed until it stops
-        matches = [hwnd for hwnd in list_app_windows() if self._is_auto_target(hwnd)]
-        stable = next((hwnd for hwnd in matches if hwnd in self._auto_target_seen), None)
-        self._auto_target_seen = matches
-        if stable is not None:
-            self._auto_target_timer.stop()
-            self._set_target(stable, get_window_title(stable))
-        elif time.monotonic() >= self._auto_target_deadline:
+        if self._auto_target_hwnd is not None:
+            if not is_window_valid(self._auto_target_hwnd):
+                self._auto_target_hwnd, self._auto_target_area = None, 0
+                self._auto_target_deadline = now + AUTO_TARGET_TIMEOUT_SEC
+            elif now >= self._auto_target_deadline:
+                self._auto_target_timer.stop()
+                return
+        areas = {hwnd: area for hwnd in list_app_windows() if (area := self._auto_target_match(hwnd))}
+        stable = [hwnd for hwnd in areas if hwnd in self._auto_target_seen]
+        self._auto_target_seen = set(areas)
+        if self._auto_target_hwnd is not None:
+            self._auto_target_area = areas.get(self._auto_target_hwnd, self._auto_target_area)
+            pid = get_window_process_id(self._auto_target_hwnd)
+            stable = [h for h in stable if areas[h] > self._auto_target_area and get_window_process_id(h) == pid]
+        if stable:
+            best = max(stable, key=areas.__getitem__)
+            if self._auto_target_hwnd is None:
+                self._auto_target_deadline = now + AUTO_TARGET_SETTLE_SEC
+            self._auto_target_hwnd, self._auto_target_area = best, areas[best]
+            self._set_target(best, get_window_title(best))
+        elif self._auto_target_hwnd is None and now >= self._auto_target_deadline:
             self._auto_target_timer.stop()
             self._show_toast(f"No {_truncate(self._auto_target_exe)} window found: use Pick Window")
 
-    def _is_auto_target(self, hwnd: int) -> bool:
+    def _auto_target_match(self, hwnd: int) -> int:
+        """Client area of a window that --auto-target-exe may pick, otherwise 0."""
         exe = get_window_exe_path(hwnd)
         if exe is None or os.path.basename(exe).lower() != self._auto_target_exe.lower() or self._is_own_window(hwnd):
-            return False
+            return 0
         rect = get_client_rect_screen(hwnd)  # None when minimized
-        return rect is not None and rect[2] > 0 and rect[3] > 0
+        if rect is None or rect[2] < AUTO_TARGET_MIN_SIZE[0] or rect[3] < AUTO_TARGET_MIN_SIZE[1]:
+            return 0
+        return rect[2] * rect[3] if get_window_title(hwnd).strip() else 0
 
     def _add_follower(self, hwnd: int, title: str) -> None:
         if hwnd == self._target_hwnd or hwnd in self._follower_hwnds:

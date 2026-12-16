@@ -507,7 +507,45 @@ def test_mirror_never_follows_links(game: Path, tmp_path: Path) -> None:
     vw.shutil.rmtree(target)
     _winapi.CreateJunction(str(private), str(target))  # the mirror itself replaced by a link
     vw.stage_preload_app(game, tmp_path / "out")
-    assert not target.is_junction() and [p.name for p in private.iterdir()] == ["keep.txt"]
+    assert not vw._is_link(os.lstat(target)) and [p.name for p in private.iterdir()] == ["keep.txt"]
+
+
+def test_mirror_link_that_cannot_be_removed_gets_its_own_message(game: Path, tmp_path: Path, monkeypatch) -> None:
+    import _winapi
+
+    private = tmp_path / "private"
+    private.mkdir()
+    (private / "keep.txt").write_text("keep")
+    target = tmp_path / "out" / "SandboxTarget" / "Growtopia"
+    target.parent.mkdir(parents=True)
+    _winapi.CreateJunction(str(private), str(target))
+
+    def denied(_path):
+        raise PermissionError(13, "denied")
+
+    with monkeypatch.context() as m:
+        m.setattr(vw.os, "rmdir", denied)
+        with pytest.raises(vw.StagingError) as info:
+            vw.stage_preload_app(game, tmp_path / "out")
+    assert "is a link and could not be removed" in str(info.value) and str(target) in str(info.value)
+    assert [p.name for p in private.iterdir()] == ["keep.txt"]
+
+
+def test_app_profiles(game: Path, tmp_path: Path) -> None:
+    growtopia = ("save.dat", "log.txt", "GT_CrashReport.txt", "*.lock")
+    assert vw.app_profile(Path("C:/x/GROWTOPIA.exe")).excluded == growtopia
+    renamed = game.with_name("Second.exe")  # started by another name: the account is still protected
+    renamed.write_bytes(b"")
+    assert vw.app_profile(renamed).excluded == growtopia
+
+    other = tmp_path / "Other" / "Other.exe"
+    other.parent.mkdir()
+    for name in ("Other.exe", "save.dat", "GT_CrashReport.txt", "a.LOG", "log.txt", "b.lock", "catalog.txt"):
+        (other.parent / name).write_text(name)
+    assert vw.app_profile(other) is vw.DEFAULT_APP_PROFILE
+    target = vw.stage_preload_app(other, tmp_path / "out").parent
+    assert sorted(p.name for p in target.iterdir()) == ["GT_CrashReport.txt", "Other.exe", "catalog.txt", "save.dat"]
+    assert " /XF *.lock *.log log.txt /A-:R " in vw.build_sandbox_boot_script(other)
 
 
 def test_mirror_failures_are_explained_and_launch_nothing(
@@ -886,7 +924,7 @@ def test_virtual_win_button_and_dialog_prefill(app, make_window, exe: Path, loca
     dlg = win._virtual_dialog
     assert dlg.isVisible() and dlg.exe_input.text() == ""
     assert dlg.findChildren(vd.IOSCard) == [dlg.sandbox_card, dlg.follow_card]
-    assert "only sees a copy of its folder without save.dat" in vd.SANDBOX_HINT
+    assert "only sees a copy of its folder" in vd.SANDBOX_HINT and "Growtopia's save.dat is left out" in vd.SANDBOX_HINT
 
     default = local / "Growtopia" / "Growtopia.exe"
     default.parent.mkdir(parents=True)
@@ -1051,9 +1089,95 @@ def test_auto_target_picks_a_stable_window(auto_window, desk, monkeypatch) -> No
     poll()
     assert win._target_hwnd is None and win._auto_target_timer.isActive()
     poll()
-    assert win._target_hwnd == C and not win._auto_target_timer.isActive()
+    assert win._target_hwnd == C
     assert win.toast_label.text() == f"Ghost target: Win{C:X}" and win.target_window_lbl.text() == f"Win{C:X}"
     assert aligned == [C]
+
+
+def test_auto_target_skips_small_and_untitled_windows(auto_window, desk, monkeypatch) -> None:  # noqa: F811
+    win, shown = auto_window
+    shown.append(C)
+    titles = {C: "Game"}
+    monkeypatch.setattr(mw, "get_window_title", lambda h: titles.get(h, ""))
+    for size, title in (((199, 600), "Game"), ((800, 149), "Game"), ((800, 600), "  ")):
+        desk.rects[C], titles[C] = (0, 0, *size), title
+        win._poll_auto_target()
+        win._poll_auto_target()
+        assert win._target_hwnd is None
+    desk.rects[C], titles[C] = (0, 0, 200, 150), "Game"
+    win._poll_auto_target()
+    win._poll_auto_target()
+    assert win._target_hwnd == C
+
+
+@pytest.fixture
+def after_launcher(auto_window, desk, monkeypatch):  # noqa: F811
+    """The small launcher window B was picked; the larger C of the same exe is next."""
+
+    class Clock:
+        now = 1000.0
+        monotonic = classmethod(lambda cls: cls.now)
+
+    win, shown = auto_window
+    monkeypatch.setattr(mw, "time", Clock)
+    pids = {A: 1, B: 1, C: 1}
+    monkeypatch.setattr(mw, "get_window_process_id", pids.get)
+    win._auto_target_deadline = Clock.now + mw.AUTO_TARGET_TIMEOUT_SEC
+    shown.append(B)
+    win._poll_auto_target()
+    win._poll_auto_target()
+    assert win._target_hwnd == B and win._auto_target_timer.isActive()
+    return win, shown, pids, Clock
+
+
+def test_auto_target_switches_to_a_larger_window(after_launcher) -> None:
+    win, shown, _pids, clock = after_launcher
+    shown.insert(0, C)
+    win._poll_auto_target()
+    assert win._target_hwnd == B  # not stable yet
+    win._poll_auto_target()
+    assert win._target_hwnd == C
+    win._poll_auto_target()
+    assert win._target_hwnd == C  # never back to the smaller one
+    clock.now += mw.AUTO_TARGET_SETTLE_SEC
+    win._poll_auto_target()
+    assert win._target_hwnd == C and not win._auto_target_timer.isActive()
+
+
+def test_auto_target_stays_with_its_process_and_time(after_launcher) -> None:
+    win, shown, pids, clock = after_launcher
+    pids[C] = 2
+    shown.append(C)
+    win._poll_auto_target()
+    win._poll_auto_target()
+    assert win._target_hwnd == B  # another copy of the program
+    pids[C] = 1
+    clock.now += mw.AUTO_TARGET_SETTLE_SEC
+    win._poll_auto_target()
+    assert win._target_hwnd == B and not win._auto_target_timer.isActive()
+
+
+def test_auto_target_searches_again_when_the_launcher_closes(after_launcher, desk) -> None:  # noqa: F811
+    win, shown, pids, clock = after_launcher
+    pids[C] = 2  # the updater started the program anew
+    shown.remove(B)
+    desk.close(B)
+    clock.now += mw.AUTO_TARGET_SETTLE_SEC + 1
+    win._poll_auto_target()
+    assert win._auto_target_timer.isActive()
+    shown.append(C)
+    win._poll_auto_target()
+    win._poll_auto_target()
+    assert win._target_hwnd == C
+
+
+@pytest.mark.parametrize("follower", [False, True])
+def test_manual_pick_ends_the_watch_for_larger_windows(after_launcher, follower: bool) -> None:
+    win, shown, _pids, _clock = after_launcher
+    _pick(win, A, "Mine", follower=follower)
+    shown.append(C)
+    assert not win._auto_target_timer.isActive()
+    assert (win._target_hwnd, win._follower_hwnds) == ((B, [A]) if follower else (A, []))
 
 
 def test_auto_target_ignores_own_windows(auto_window, monkeypatch) -> None:

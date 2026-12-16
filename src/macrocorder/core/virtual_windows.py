@@ -2,7 +2,8 @@
 
 Nothing here touches another process, and the Windows Sandbox enabler script is written but
 never run. The optional app to preload is started inside the sandbox only. The sandbox never sees
-the app's real folder: the host mirrors it without save.dat and shares that copy, read-only.
+the app's real folder: the host mirrors it without the files its AppProfile excludes
+and shares that copy, read-only.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -41,8 +43,6 @@ SYNC_FINISH_GRACE_MS = 500
 SANDBOX_STAGE_DIR_NAME = "SandboxApp"  # host folder that holds only the copied exe and the boot script
 SANDBOX_BOOT_NAME = "sandbox_boot.cmd"
 SANDBOX_TARGET_STAGE_DIR_NAME = "SandboxTarget"  # host folder with the copies of apps to preload
-# Account, log and lock files that never get into the sandbox
-PRELOAD_EXCLUDED = ("save.dat", "log.txt", "GT_CrashReport.txt", "*.lock")
 SANDBOX_IN_USE_TEXT = "Close the running Virtual Windows sandbox first, then launch again."
 WSB_FILE_NAME = "macrocorder_virtual_windows.wsb"
 ENABLER_FILE_NAME = "enable_windows_sandbox_win11_home.bat"
@@ -67,10 +67,39 @@ def app_data_root() -> Path:
 _SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._+,@#()\[\]'-]*")
 
 
+@dataclass(frozen=True, slots=True)
+class AppProfile:
+    """What is special about an app to preload."""
+
+    excluded: tuple[str, ...] = ("*.lock", "*.log", "log.txt")  # file names that never get into the sandbox
+    install_path: str | None = None  # below %LOCALAPPDATA%; offered when no window is picked
+
+
+DEFAULT_APP_PROFILE = AppProfile()
+APP_PROFILES = {  # by exe name in lower case
+    "growtopia.exe": AppProfile(
+        excluded=("save.dat", "log.txt", "GT_CrashReport.txt", "*.lock"),  # save.dat holds the account
+        install_path=r"Growtopia\Growtopia.exe",
+    ),
+}
+
+
+def app_profile(exe: Path) -> AppProfile:
+    """Profile of `exe`, or of a known app in the same folder: its files need the same care."""
+    for name, profile in APP_PROFILES.items():
+        if exe.name.lower() == name or (exe.parent / name).is_file():
+            return profile
+    return DEFAULT_APP_PROFILE
+
+
 def default_preload_exe() -> Path | None:
-    """%LOCALAPPDATA%\\Growtopia\\Growtopia.exe, or None when it is not installed."""
-    exe = app_data_root().parent / "Growtopia" / "Growtopia.exe"
-    return exe if exe.is_file() else None
+    """The first app with a profile that is installed in its usual place, or None."""
+    for profile in APP_PROFILES.values():
+        if profile.install_path is not None:
+            exe = app_data_root().parent / profile.install_path
+            if exe.is_file():
+                return exe
+    return None
 
 
 def _moved_user_folders() -> list[Path]:
@@ -222,7 +251,7 @@ set "APP_DIR=%LOCALAPPDATA%\@FOLDER@"
 set "LAUNCHER=%USERPROFILE%\Desktop\Launch @FOLDER@.cmd"
 set "ERROR_NOTE=%USERPROFILE%\Desktop\@FOLDER@ was not started.txt"
 
-rem The app gets a writable copy of its folder. The host left out account and log files already;
+rem The app gets a writable copy of its folder. The host left out these files already;
 rem /XF is a second guard.
 rem /R and /W: the default is to retry an unreadable file for a year
 "%SystemRoot%\System32\robocopy.exe" "@SOURCE@" "%APP_DIR%" /E /XF @EXCLUDED@ /A-:R /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS
@@ -254,7 +283,7 @@ def build_sandbox_boot_script(preload_exe: Path) -> str:
         "@FOLDER@": preload_exe.parent.name,
         "@EXE@": preload_exe.name,
         "@SOURCE@": SANDBOX_TARGET_APP_DIR,
-        "@EXCLUDED@": " ".join(PRELOAD_EXCLUDED),
+        "@EXCLUDED@": " ".join(app_profile(preload_exe).excluded),
         "@FOLLOWER@": _follower_command("Macrocorder.exe"),
     }
     # In one pass, so that a name containing a placeholder stays as it is
@@ -284,6 +313,22 @@ class StagingCancelled(Exception):
     """Macrocorder is closing."""
 
 
+def _is_link(info: os.stat_result) -> bool:
+    """Symbolic link or junction, from an lstat() result."""
+    return stat.S_ISLNK(info.st_mode) or info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+
+
+def _remove_link(path: Path) -> None:
+    """Remove the link itself, never anything in the folder it points to."""
+    try:
+        if os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_DIRECTORY:
+            os.rmdir(path)
+        else:
+            os.unlink(path)
+    except OSError as exc:
+        raise StagingError(f"{path} is a link and could not be removed. Delete it, then launch again.") from exc
+
+
 def _scan_tree(root: Path, keep_links: bool) -> dict[str, tuple[int, int] | str]:
     """{relative path: (size, mtime) of a file, "dir" or "link"}; links are never followed."""
     found: dict[str, tuple[int, int] | str] = {}
@@ -293,7 +338,7 @@ def _scan_tree(root: Path, keep_links: bool) -> dict[str, tuple[int, int] | str]
         with os.scandir(root / parent) as entries:
             for entry in entries:
                 rel = os.path.join(parent, entry.name)
-                if entry.is_symlink() or entry.is_junction():
+                if _is_link(entry.stat(follow_symlinks=False)):
                     if keep_links:
                         found[rel] = "link"
                 elif entry.is_dir():
@@ -308,18 +353,13 @@ def _scan_tree(root: Path, keep_links: bool) -> dict[str, tuple[int, int] | str]
     return found
 
 
-def _is_excluded(rel: str) -> bool:
-    name = os.path.basename(rel)
-    return any(fnmatch(name, pattern) for pattern in PRELOAD_EXCLUDED)  # ignores case on Windows
-
-
 def stage_preload_app(
     exe: Path,
     output_dir: Path,
     on_progress: Callable[[int, int], None] | None = None,
     cancel: threading.Event | None = None,
 ) -> Path:
-    """Mirror the folder of the (validated) `exe` without PRELOAD_EXCLUDED; returns the copied exe.
+    """Mirror the folder of the (validated) `exe` without its excluded files; returns the copied exe.
 
     Only new and changed files are copied, and whatever else is in the mirror is deleted there.
     The original folder is only read. `on_progress` gets (copied bytes, bytes to copy).
@@ -337,11 +377,16 @@ def stage_preload_app(
         found = _scan_tree(source, keep_links=False)
     except OSError as exc:
         raise StagingError(f"Could not read the folder of {app}: {exc}") from exc
-    wanted = {rel: kind for rel, kind in found.items() if kind == "dir" or not _is_excluded(rel)}
+    excluded = app_profile(exe).excluded  # fnmatch ignores case on Windows
+    wanted = {
+        rel: kind
+        for rel, kind in found.items()
+        if kind == "dir" or not any(fnmatch(os.path.basename(rel), pattern) for pattern in excluded)
+    }
     try:
         check_cancel()
-        if target.is_junction() or target.is_symlink():
-            target.unlink()  # its destination is not ours to change
+        if os.path.lexists(target) and _is_link(os.lstat(target)):
+            _remove_link(target)  # its destination is not ours to change
         target.mkdir(parents=True, exist_ok=True)
         staged = _scan_tree(target, keep_links=True)
         # Children first. Deleting before copying also frees the space
@@ -349,6 +394,8 @@ def stage_preload_app(
             if rel not in wanted or (staged[rel] != wanted[rel] and "dir" in (staged[rel], wanted[rel])):
                 if staged[rel] == "dir":
                     (target / rel).rmdir()
+                elif staged[rel] == "link":
+                    _remove_link(target / rel)
                 else:
                     (target / rel).unlink()
                 del staged[rel]
