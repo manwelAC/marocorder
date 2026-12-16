@@ -299,6 +299,7 @@ class VirtualWindowDialog(QWidget):
         """Match the height to the wrapped texts (nested layouts don't pass it up on their own)."""
         for lbl in self._wrapped:
             lbl.ensurePolished()
+            lbl.setMinimumHeight(0)  # heightForWidth() never goes below it, so the label could only grow
             lbl.setFixedHeight(lbl.heightForWidth(self.TEXT_WIDTH))
         for card in (self.profile_card, self.sandbox_card, self.follow_card):
             card.layout().activate()

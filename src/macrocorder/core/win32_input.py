@@ -394,6 +394,28 @@ def get_window_center_physical(hwnd: int) -> tuple[int, int] | None:
     return None
 
 
+def move_window_center_physical(hwnd: int, x: int, y: int) -> bool:
+    """Put the center of an own window on a physical desktop pixel, whatever the monitor scaling."""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    try:
+        # Entering a monitor with other scaling resizes the window, which shifts its center: correct once
+        for _ in range(2):
+            rect = wintypes.RECT()
+            if not _user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+                return False
+            if ((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2) == (x, y):
+                return True
+            left = x - (rect.right - rect.left) // 2
+            top = y - (rect.bottom - rect.top) // 2
+            flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+            if not _user32.SetWindowPos(wintypes.HWND(hwnd), None, left, top, 0, 0, flags):
+                return False
+        return True
+    except Exception:
+        return False
+
+
 def get_cursor_pos() -> tuple[int, int]:
     """Return the current physical cursor position (GetCursorPos)."""
     if not IS_WINDOWS:

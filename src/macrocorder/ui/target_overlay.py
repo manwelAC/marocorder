@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLayout,
     QMenu,
     QPushButton,
     QWidget,
@@ -26,16 +27,39 @@ from PySide6.QtWidgets import (
 
 from macrocorder.core.models import ClickTarget
 from macrocorder.core.win32_input import (
+    get_cursor_pos,
     get_window_center_physical,
+    move_window_center_physical,
     normalized_client_to_screen,
     set_window_click_through,
 )
 from macrocorder.ui import icons
 from macrocorder.ui.themes import ThemePalette, build_menu_stylesheet
+from macrocorder.ui.window_drag import start_system_move
+
+
+def _has_native_windows() -> bool:
+    return QGuiApplication.platformName() == "windows"
+
+
+def physical_to_logical(px: int, py: int) -> QPoint:
+    """Map a desktop pixel to Qt coordinates: each screen keeps its physical origin and is scaled from there."""
+    screens = QGuiApplication.screens()
+    for screen in screens:
+        geo, dpr = screen.geometry(), screen.devicePixelRatio()
+        x, y = (px - geo.x()) / dpr, (py - geo.y()) / dpr
+        if 0 <= x < geo.width() and 0 <= y < geo.height():
+            return QPoint(round(geo.x() + x), round(geo.y() + y))
+    return QPoint(px, py)
 
 
 class TargetPinWidget(QWidget):
-    """Draggable always-on-top numbered circular target marker on the desktop."""
+    """Draggable always-on-top numbered circular target marker on the desktop.
+
+    The pin's center is the pixel that gets clicked, so it is positioned in physical pixels. It does
+    not use startSystemMove(): Windows pushes a window released above the top of the screen back
+    down, which would move targets near the top edge.
+    """
 
     moved = Signal(int)                # index
     selected = Signal(int)             # index
@@ -54,6 +78,8 @@ class TargetPinWidget(QWidget):
         self._active = False
         self._click_through = False
         self._drag_offset: QPoint | None = None
+        self._drag_center: tuple[int, int] | None = None  # pin center minus cursor, physical
+        self._place_on_show = False
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -97,18 +123,32 @@ class TargetPinWidget(QWidget):
         self.update()
 
     def move_center_to_logical(self, lx: int, ly: int) -> None:
+        self._place_on_show = False
         self.move(lx - self.PIN_SIZE // 2, ly - self.PIN_SIZE // 2)
         self.sync_target_from_window()
 
     def move_center_to_physical(self, px: int, py: int) -> None:
-        dpr = self.devicePixelRatioF() or 1.0
-        lx = int(round(px / dpr))
-        ly = int(round(py / dpr))
-        self.move(lx - self.PIN_SIZE // 2, ly - self.PIN_SIZE // 2)
-        # Keep exact requested physical coords if not yet realized
         self._target.x = int(px)
         self._target.y = int(py)
+        if not self._place_on_target():
+            dpr = self.devicePixelRatioF() or 1.0
+            lx = int(round(px / dpr))
+            ly = int(round(py / dpr))
+            self.move(lx - self.PIN_SIZE // 2, ly - self.PIN_SIZE // 2)
+        self._place_on_show = not self.isVisible()
         self._refresh_tooltip()
+
+    def _place_on_target(self) -> bool:
+        """Center the pin on its target; dividing by the scale is wrong on a second monitor."""
+        return _has_native_windows() and move_window_center_physical(
+            int(self.winId()), self._target.x, self._target.y
+        )
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._place_on_show:
+            self._place_on_show = False
+            self._place_on_target()
 
     def sync_target_from_window(self) -> None:
         phys = get_window_center_physical(int(self.winId())) if self.isVisible() else None
@@ -122,6 +162,11 @@ class TargetPinWidget(QWidget):
         self._refresh_tooltip()
 
     def logical_center(self) -> QPoint:
+        # geometry() only follows a native move once its events are processed, so start from the pixel
+        if _has_native_windows():
+            center = get_window_center_physical(int(self.winId()))
+            if center is not None:
+                return physical_to_logical(*center)
         return self.geometry().center()
 
     def _refresh_tooltip(self) -> None:
@@ -148,6 +193,10 @@ class TargetPinWidget(QWidget):
             return
         if event.button() == Qt.MouseButton.LeftButton:
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            center = get_window_center_physical(int(self.winId())) if _has_native_windows() else None
+            if center is not None:
+                cx, cy = get_cursor_pos()
+                self._drag_center = (center[0] - cx, center[1] - cy)
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             self.selected.emit(self._index)
             event.accept()
@@ -158,16 +207,26 @@ class TargetPinWidget(QWidget):
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
-            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            if not self._drag_to_cursor():
+                self.move(event.globalPosition().toPoint() - self._drag_offset)
             self.sync_target_from_window()
             # A saved window-relative position no longer describes where the user put the pin
             self._target.rel_x = self._target.rel_y = None
             self.moved.emit(self._index)
             event.accept()
 
+    def _drag_to_cursor(self) -> bool:
+        if self._drag_center is None:
+            return False
+        cx, cy = get_cursor_pos()
+        return move_window_center_physical(
+            int(self.winId()), cx + self._drag_center[0], cy + self._drag_center[1]
+        )
+
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if self._drag_offset is not None:
             self._drag_offset = None
+            self._drag_center = None
             self.setCursor(Qt.CursorShape.OpenHandCursor)
             self.sync_target_from_window()
             self.moved.emit(self._index)
@@ -387,10 +446,10 @@ class TargetFloatingBar(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setFixedHeight(46)
 
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(12, 6, 10, 6)
+        lay.setContentsMargins(12, 7, 10, 7)  # 46 px high with the 32 px buttons
+        lay.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)  # the size can't run away (window_drag.py)
         lay.setSpacing(6)
 
         self.count_lbl = QLabel("0 pts")
@@ -492,6 +551,10 @@ class TargetFloatingBar(QWidget):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            if start_system_move(self):
+                self._drag_offset = None
+                event.accept()
+                return
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
         super().mousePressEvent(event)
 

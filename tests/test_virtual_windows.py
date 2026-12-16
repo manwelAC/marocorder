@@ -658,7 +658,14 @@ def test_sandbox_section_explains_home_edition(make_window, popen, local: Path, 
     text = dlg.sandbox_status.text()
     assert vw.ENABLER_FILE_NAME in text and "Run as administrator" in text and "unofficial" in text
     assert not dlg.folder_btn.isHidden() and popen == []
+    # pytest temp paths vary in length and can wrap to extra lines, so measure with a real profile path
+    dlg.show_sandbox_text(text.replace(str(local), r"C:\Users\username\AppData\Local"))
     assert dlg.height() <= 700
+    fitted = dlg.height()
+    dlg.show_sandbox_text(text * 2)
+    assert dlg.height() > fitted
+    dlg.show_sandbox_text("Short")  # shrinks again after a long message
+    assert dlg.height() < fitted
 
 
 def test_follow_host_setting_and_flag(make_window, tmp_path: Path) -> None:
