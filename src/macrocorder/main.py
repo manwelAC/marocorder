@@ -48,6 +48,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--sync-dir", type=Path, default=None, help="host/follower sync folder (default: .sync in the macros folder)"
     )
+    parser.add_argument(
+        "--auto-target-exe",
+        metavar="NAME",
+        default=None,
+        help="pick the first window of this program (e.g. Game.exe) as Ghost BG target when it opens",
+    )
     return parser.parse_known_args(argv)[0]  # Qt handles its own options
 
 
@@ -66,6 +72,7 @@ def run() -> int:
         macros_dir=args.macros_dir or _resolve_macros_dir(),
         follower_sync=args.follower_sync,
         sync_dir=args.sync_dir,
+        auto_target_exe=args.auto_target_exe,
     )
     window.setWindowIcon(app_icon)
     window.show()

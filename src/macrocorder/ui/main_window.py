@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-import subprocess
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -51,9 +51,9 @@ from macrocorder.core.virtual_windows import (
     SandboxSyncBridge,
     SyncCommand,
     app_data_root,
+    default_preload_exe,
     is_windows_sandbox_available,
     launch_windows_sandbox_wsb,
-    spawn_virtual_profile_window,
     to_follower_recording,
 )
 from macrocorder.core.win32_input import (
@@ -65,6 +65,7 @@ from macrocorder.core.win32_input import (
     is_point_in_rect,
     is_window_minimized,
     is_window_valid,
+    list_app_windows,
     normalize_to_rect,
 )
 from macrocorder.ui import icons
@@ -75,7 +76,7 @@ from macrocorder.ui.target_overlay import TargetOverlayController
 from macrocorder.ui.targets_panel import TargetsPanel
 from macrocorder.ui.themes import THEME_ORDER, THEMES, ThemePalette, build_menu_stylesheet, build_stylesheet
 from macrocorder.ui.timeline import LibraryPanel, TimelinePanel
-from macrocorder.ui.virtual_window_dialog import NewWindowWatcher, VirtualWindowDialog
+from macrocorder.ui.virtual_window_dialog import VirtualWindowDialog
 from macrocorder.ui.window_drag import ScreenChangeSizeGuard, start_system_move
 from macrocorder.ui.window_picker import WindowPickerOverlay
 from macrocorder.ui.widgets import (
@@ -120,6 +121,9 @@ PLAYBACK_MODE_TOOLTIPS = [
     "• Drags are replayed while the button is held.",
 ]
 
+AUTO_TARGET_POLL_MS = 500
+AUTO_TARGET_TIMEOUT_SEC = 60.0
+
 
 def _truncate(text: str, limit: int = 30) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
@@ -158,6 +162,7 @@ class MacrocorderWindow(QWidget):
         settings_path: Path | None = None,
         follower_sync: bool = False,
         sync_dir: Path | None = None,
+        auto_target_exe: str | None = None,
     ) -> None:
         super().__init__()
         self.setWindowTitle("Macrocorder")
@@ -211,12 +216,8 @@ class MacrocorderWindow(QWidget):
 
         self._storage = MacroStorage(macros_dir)
 
-        # Virtual windows: app copies started from the dialog, and host -> follower sync
+        # Virtual windows: Windows Sandbox launched from the dialog, and host -> follower sync
         self._virtual_dialog: VirtualWindowDialog | None = None
-        self._virtual_processes: list[subprocess.Popen] = []
-        self._window_watcher = NewWindowWatcher(self)
-        self._window_watcher.found.connect(self._on_virtual_window_found)
-        self._window_watcher.failed.connect(self._on_virtual_window_failed)
         self._follower_sync = follower_sync  # --follower-sync: on for this session, not saved
         self._follow_host = False
         self._following_run = False  # the current playback was started by the host
@@ -232,6 +233,13 @@ class MacrocorderWindow(QWidget):
         self._sync_finish_timer.setSingleShot(True)
         self._sync_finish_timer.setInterval(SYNC_FINISH_GRACE_MS)
         self._sync_finish_timer.timeout.connect(lambda: self._publish_host_stop(completed=True))
+        # --auto-target-exe: waits for the first window of that program
+        self._auto_target_exe = (auto_target_exe or "").strip()
+        self._auto_target_seen: list[int] = []  # matching windows at the previous poll
+        self._auto_target_deadline = 0.0
+        self._auto_target_timer = QTimer(self)
+        self._auto_target_timer.setInterval(AUTO_TARGET_POLL_MS)
+        self._auto_target_timer.timeout.connect(self._poll_auto_target)
         self._signals = EngineSignals(self)
 
         # Floating iOS Dynamic Island HUD
@@ -302,6 +310,9 @@ class MacrocorderWindow(QWidget):
 
         if self._hotkeys is not None:
             self._hotkeys.start()
+        if self._auto_target_exe:
+            self._auto_target_deadline = time.monotonic() + AUTO_TARGET_TIMEOUT_SEC
+            self._auto_target_timer.start()
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -665,7 +676,7 @@ class MacrocorderWindow(QWidget):
             lambda pos: self._build_follower_menu().popup(self.add_follower_btn.mapToGlobal(pos))
         )
         self.virtual_win_btn = IOSPillButton("Virtual Win", variant="neutral", height=24, radius=8)
-        self.virtual_win_btn.setToolTip("Open another copy of the app, Windows Sandbox, or follow another Macrocorder")
+        self.virtual_win_btn.setToolTip("Run an app in Windows Sandbox, or follow another Macrocorder")
         self.virtual_win_btn.clicked.connect(self._open_virtual_windows)
         self._target_btns = (self.pick_window_btn, self.add_follower_btn, self.virtual_win_btn)
         well_lay.addStretch(1)
@@ -1104,6 +1115,10 @@ class MacrocorderWindow(QWidget):
         if self._picking_follower:
             self._add_follower(hwnd, title)
             return
+        self._auto_target_timer.stop()  # the user's own choice wins
+        self._set_target(hwnd, title)
+
+    def _set_target(self, hwnd: int, title: str) -> None:
         if hwnd != self._target_hwnd:
             self._follower_hwnds = []
         self._target_hwnd = hwnd
@@ -1118,6 +1133,28 @@ class MacrocorderWindow(QWidget):
             self._on_targets_changed()
         self._show_toast(f"Ghost target: {_truncate(self._target_title or 'untitled window', 36)}")
 
+    def _poll_auto_target(self) -> None:
+        """Pick the window of --auto-target-exe once it was there at two polls in a row."""
+        if self._player.is_playing:
+            self._auto_target_seen = []
+            return  # target windows are fixed until it stops
+        matches = [hwnd for hwnd in list_app_windows() if self._is_auto_target(hwnd)]
+        stable = next((hwnd for hwnd in matches if hwnd in self._auto_target_seen), None)
+        self._auto_target_seen = matches
+        if stable is not None:
+            self._auto_target_timer.stop()
+            self._set_target(stable, get_window_title(stable))
+        elif time.monotonic() >= self._auto_target_deadline:
+            self._auto_target_timer.stop()
+            self._show_toast(f"No {_truncate(self._auto_target_exe)} window found: use Pick Window")
+
+    def _is_auto_target(self, hwnd: int) -> bool:
+        exe = get_window_exe_path(hwnd)
+        if exe is None or os.path.basename(exe).lower() != self._auto_target_exe.lower() or self._is_own_window(hwnd):
+            return False
+        rect = get_client_rect_screen(hwnd)  # None when minimized
+        return rect is not None and rect[2] > 0 and rect[3] > 0
+
     def _add_follower(self, hwnd: int, title: str) -> None:
         if hwnd == self._target_hwnd or hwnd in self._follower_hwnds:
             self._show_toast("Window already added")
@@ -1128,14 +1165,13 @@ class MacrocorderWindow(QWidget):
         self._show_toast(f"Added follower: {_truncate(title or 'untitled window', 36)}")
 
     # ------------------------------------------------------------------
-    # Virtual Windows: app copies, Windows Sandbox, Follow Host
+    # Virtual Windows: Windows Sandbox, Follow Host
     # ------------------------------------------------------------------
     def _open_virtual_windows(self) -> None:
         if self._targets_locked():
             return
         if self._virtual_dialog is None:
             dialog = VirtualWindowDialog(self._theme, self)
-            dialog.launch_requested.connect(self._launch_virtual_app)
             dialog.sandbox_requested.connect(self._launch_sandbox)
             dialog.open_folder_requested.connect(
                 lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(app_data_root())))
@@ -1145,8 +1181,8 @@ class MacrocorderWindow(QWidget):
             dialog.set_sandbox_available(is_windows_sandbox_available())
             self._virtual_dialog = dialog
         dialog = self._virtual_dialog
-        if is_window_valid(self._target_hwnd):
-            dialog.set_auto_exe_path(get_window_exe_path(self._target_hwnd))
+        target_exe = get_window_exe_path(self._target_hwnd) if is_window_valid(self._target_hwnd) else None
+        dialog.set_auto_exe_path(target_exe or str(default_preload_exe() or ""))
         if not dialog.isVisible():
             dialog.fit_height()
             dialog.move(self.frameGeometry().center() - dialog.rect().center())  # before show(): see __init__
@@ -1154,55 +1190,16 @@ class MacrocorderWindow(QWidget):
         dialog.raise_()
         dialog.activateWindow()
 
-    def _launch_virtual_app(self, exe_path: str, slot: int) -> None:
-        dialog = self._virtual_dialog
-        if dialog is None or self._window_watcher.is_active or self._targets_locked():
-            return
-        if not exe_path:
-            dialog.set_launch_status("Pick the app's .exe first.")
-            return
-        if not is_window_valid(self._target_hwnd):
-            dialog.set_launch_status("Pick the main window first (Pick Window); the new one will follow it.")
-            return
-        try:
-            proc = spawn_virtual_profile_window(exe_path, slot)
-        except (OSError, ValueError) as exc:
-            if getattr(exc, "winerror", None) == 740:  # ERROR_ELEVATION_REQUIRED
-                message = "This app needs administrator rights and can't be started from here."
-            else:
-                message = f"Could not start the app: {exc}"
-            dialog.set_launch_status(message)
-            return
-        self._virtual_processes = [p for p in self._virtual_processes if p.poll() is None] + [proc]
-        self._window_watcher.start(proc)
-        dialog.set_launch_status(f"Started {Path(exe_path).name} in slot {slot}. Waiting for its window…", busy=True)
-
-    def _on_virtual_window_found(self, hwnd: int) -> None:
-        title = _truncate(get_window_title(hwnd) or "untitled window", 40)
-        if self._player.is_playing:
-            self._on_virtual_window_failed(f"“{title}” opened during playback. Stop, then add it with + Follower.")
-        elif not is_window_valid(self._target_hwnd):
-            self._on_virtual_window_failed(f"“{title}” opened, but the main window is gone. Pick your windows again.")
-        else:
-            self._add_follower(hwnd, title)
-            if self._virtual_dialog is not None:
-                self._virtual_dialog.set_launch_status(f"“{title}” opened and now follows the main window.")
-
-    def _on_virtual_window_failed(self, reason: str) -> None:
-        if self._virtual_dialog is not None:
-            self._virtual_dialog.set_launch_status(reason)
-        self._show_toast("Virtual window was not added as follower")
-
-    def _launch_sandbox(self) -> None:
+    def _launch_sandbox(self, preload_exe_path: str) -> None:
         dialog = self._virtual_dialog
         if dialog is None or self._targets_locked():
             return
         try:
-            result = launch_windows_sandbox_wsb(self._sync_bridge.path.parent)
+            result = launch_windows_sandbox_wsb(self._sync_bridge.path.parent, preload_exe=preload_exe_path)
         except OSError as exc:
             dialog.show_sandbox_text(f"Could not prepare Windows Sandbox: {exc}")
             return
-        dialog.show_sandbox_result(result)
+        dialog.show_sandbox_result(result, Path(preload_exe_path).name if preload_exe_path else "")
 
     def _on_follow_host_toggled(self, on: bool) -> None:
         """The user's own choice, so it is saved (unlike --follower-sync)."""
@@ -1918,7 +1915,7 @@ class MacrocorderWindow(QWidget):
         elif self._sync_finish_timer.isActive():
             self._publish_host_stop(completed=True)
         self._sync_timer.stop()
-        self._window_watcher.stop()
+        self._auto_target_timer.stop()
         if self._virtual_dialog is not None:
             self._virtual_dialog.close()
         if self._hotkeys is not None:
