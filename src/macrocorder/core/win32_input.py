@@ -513,15 +513,15 @@ def get_window_exe_path(hwnd: int | None) -> str | None:
         _kernel32.CloseHandle(handle)
 
 
-def find_process_windows(pid: int) -> list[int]:
-    """Visible, unowned, non-tool top-level windows of process `pid`, topmost first."""
+def list_app_windows() -> list[int]:
+    """Visible, unowned, non-tool top-level windows of all processes, topmost first."""
     if not IS_WINDOWS:
         return []
     found: list[int] = []
 
     def visit(hwnd, _lparam) -> bool:
         try:
-            if get_window_process_id(hwnd) == pid and is_window_on_screen(hwnd):
+            if is_window_on_screen(hwnd):
                 handle = wintypes.HWND(hwnd)
                 style = int(_user32.GetWindowLongW(handle, GWL_EXSTYLE))
                 if not _user32.GetWindow(handle, GW_OWNER) and not style & WS_EX_TOOLWINDOW:

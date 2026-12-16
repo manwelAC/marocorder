@@ -1,13 +1,17 @@
-"""Virtual Windows: redirected profiles, Windows Sandbox files, host/follower sync and UI wiring.
+"""Virtual Windows: Windows Sandbox files, host/follower sync and UI wiring.
 
-No process is started and no real window is touched: subprocess and user32 are faked.
+No app is started and no real window is touched: subprocess and user32 are faked. Only the boot
+script really runs in cmd.exe, with temporary folders and without its start commands.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -63,40 +67,6 @@ def exe(tmp_path: Path) -> Path:
     path.parent.mkdir()
     path.write_bytes(b"")
     return path
-
-
-# ---------------------------------------------------------------------------
-# Redirected profiles
-# ---------------------------------------------------------------------------
-def test_spawn_redirects_profile_into_slot(local: Path, popen, exe: Path, monkeypatch) -> None:
-    monkeypatch.setenv("SOME_OTHER", "kept")
-    proc = vw.spawn_virtual_profile_window(exe, 2)
-    assert popen == [proc]
-    slot = local / "Macrocorder" / "VirtualWindows" / "Slot_2"
-    expected = {
-        "USERPROFILE": slot,
-        "LOCALAPPDATA": slot / "AppData" / "Local",
-        "APPDATA": slot / "AppData" / "Roaming",
-        "TEMP": slot / "Temp",
-        "TMP": slot / "Temp",
-    }
-    assert proc.args == [str(exe)] and proc.kwargs["cwd"] == str(exe.parent)
-    assert not proc.kwargs.get("shell")
-    env = proc.kwargs["env"]
-    assert {k: env[k] for k in expected} == {k: str(v) for k, v in expected.items()}
-    assert env["SOME_OTHER"] == "kept"
-    assert all(p.is_dir() for p in expected.values())
-    assert os.environ["LOCALAPPDATA"] == str(local)  # our own environment is untouched
-
-
-def test_spawn_rejects_unusable_paths(local: Path, popen, exe: Path) -> None:
-    with pytest.raises(ValueError):
-        vw.spawn_virtual_profile_window(exe.with_suffix(".bat"))
-    with pytest.raises(FileNotFoundError):
-        vw.spawn_virtual_profile_window(exe.with_name("gone.exe"))
-    with pytest.raises(ValueError):
-        vw.spawn_virtual_profile_window(exe, 0)
-    assert popen == [] and not local.exists()
 
 
 def test_get_window_exe_path_uses_limited_access_and_closes_handle(monkeypatch) -> None:
@@ -263,7 +233,7 @@ def test_exe_in_use_is_explained_instead_of_raised(
     assert "No space left" in launch().app_problem and len(popen) == 2
 
 
-def test_find_process_windows_survives_errors(monkeypatch) -> None:
+def test_list_app_windows_survives_errors(monkeypatch) -> None:
     class User32:
         def EnumWindows(self, callback, _lparam):
             self.results = [callback(h, 0) for h in (A, B, C)]
@@ -274,17 +244,399 @@ def test_find_process_windows_survives_errors(monkeypatch) -> None:
         def GetWindow(self, _h, _cmd):
             return None
 
-    def pid_of(hwnd):
+    def on_screen(hwnd):
         if hwnd == A:
             raise OSError("window just closed")
-        return 5
+        return True
 
     fake = User32()
     monkeypatch.setattr(w, "_user32", fake)
-    monkeypatch.setattr(w, "get_window_process_id", pid_of)
-    monkeypatch.setattr(w, "is_window_on_screen", lambda _h: True)
-    assert w.find_process_windows(5) == [B, C]
+    monkeypatch.setattr(w, "is_window_on_screen", on_screen)
+    assert w.list_app_windows() == [B, C]
     assert fake.results == [1, 1, 1]
+
+
+# ---------------------------------------------------------------------------
+# App to preload
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def game(tmp_path: Path) -> Path:
+    """An installed game with account and log files, also in subfolders."""
+    folder = tmp_path / "apps & more" / "Growtopia"
+    (folder / "data").mkdir(parents=True)
+    for name in ("Growtopia.exe", "save.dat", "SAVE.DAT.txt", "log.txt", "GT_CrashReport.txt", "x.lock"):
+        (folder / name).write_text(name)
+    for name in ("save.dat", "level.dat"):
+        (folder / "data" / name).write_text(name)
+    (folder / "data" / "level.dat").chmod(0o444)
+    return folder / "Growtopia.exe"
+
+
+def test_default_preload_exe(local: Path) -> None:
+    assert vw.default_preload_exe() is None
+    exe = local / "Growtopia" / "Growtopia.exe"
+    exe.parent.mkdir(parents=True)
+    assert vw.default_preload_exe() is None
+    exe.write_bytes(b"")
+    assert vw.default_preload_exe() == exe
+    assert vw.validate_preload_exe(exe) == (exe.resolve(), None)
+
+
+def test_validate_preload_accepts_nothing_and_app_folders(game: Path) -> None:
+    for empty in (None, "", "  "):
+        assert vw.validate_preload_exe(empty) == (None, None)
+    assert vw.validate_preload_exe(game) == (game.resolve(), None)
+    assert vw.validate_preload_exe(f" {game} ") == (game.resolve(), None)
+    assert vw.validate_preload_exe(game.parent / "data" / ".." / "Growtopia.exe") == (game.resolve(), None)
+
+
+def test_validate_preload_rejects_files(local: Path, game: Path, monkeypatch) -> None:
+    def error(path) -> str:
+        exe, problem = vw.validate_preload_exe(path)
+        assert exe is None
+        return problem
+
+    assert "not found" in error(game.with_name("gone.exe")) and "not found" in error(game.parent)
+    assert error("C:\\a\0b.exe")
+    assert ".exe file" in error(game.with_name("save.dat"))
+    own = game.with_name("Renamed.exe")
+    own.write_bytes(b"")
+    assert vw.validate_preload_exe(own) == (own.resolve(), None)
+    monkeypatch.setattr(vw, "resolve_sandbox_exe", lambda: own.resolve())
+    assert "Macrocorder already runs" in error(own)
+    staged = local / "Macrocorder" / "SandboxApp" / "Macrocorder.exe"
+    other_build = game.parent.parent / "dist" / "Macrocorder.exe"
+    for path in (staged, other_build):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"")
+        assert "Macrocorder already runs" in error(path)
+    mirrored = local / "Macrocorder" / "SandboxTarget" / "Growtopia" / "Growtopia.exe"
+    mirrored.parent.mkdir(parents=True)
+    mirrored.write_bytes(b"")
+    assert "own copy" in error(mirrored)
+
+
+def test_validate_preload_rejects_shared_folders(local: Path, tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "disk"
+    home, windows, moved = root / "Users" / "me", root / "Windows", root / "Cloud" / "Documents"
+    temp = home / "AppData" / "Local" / "Temp"
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("SystemRoot", str(windows))
+    for name in ("TEMP", "TMP"):
+        monkeypatch.setenv(name, str(temp))
+    monkeypatch.setattr(vw.tempfile, "gettempdir", lambda: str(temp))
+    monkeypatch.setattr(vw, "_moved_user_folders", lambda: [moved])
+
+    def check(folder: Path) -> str | None:
+        folder.mkdir(parents=True, exist_ok=True)
+        exe = folder / "App.exe"
+        exe.write_bytes(b"")
+        return vw.validate_preload_exe(exe)[1]
+
+    rejected = [windows, windows / "System32", home, temp, moved, moved.parent, local]
+    rejected += [home / name for name in ("Desktop", "Downloads", "Documents")]
+    rejected += [home.parent, temp.parent, root]  # ancestors
+    for folder in rejected:
+        assert "not a dedicated app folder" in (check(folder) or ""), folder
+    for folder in (home / "Desktop" / "Game", home / "Downloads" / "Game", temp / "Game", temp.parent / "Game"):
+        assert check(folder) is None, folder
+
+
+def test_validate_preload_rejects_drive_root(monkeypatch) -> None:
+    monkeypatch.setattr(vw.Path, "is_file", lambda _self: True)
+    assert "not a dedicated app folder" in vw.validate_preload_exe("Q:\\App.exe")[1]
+
+
+@pytest.mark.parametrize("char", ["&", "^", "%", "é", ";", "="])
+def test_validate_preload_rejects_unsafe_names(game: Path, char: str) -> None:
+    bad_exe = game.with_name(f"a{char}b.exe")
+    bad_folder = game.parent.parent / f"a{char}b" / "App.exe"
+    bad_folder.parent.mkdir()
+    for path in (bad_exe, bad_folder):
+        path.write_bytes(b"")
+        exe, problem = vw.validate_preload_exe(path)
+        assert exe is None and f"a{char}b" in problem
+
+
+def test_safe_names_exclude_what_batch_files_or_windows_give_a_meaning() -> None:
+    # Most of these can't even be in a Windows file name
+    for char in "\"&|<>^%/\\\n\r:*?\0":
+        assert not vw._SAFE_NAME.fullmatch(f"a{char}b.exe") and not vw._SAFE_NAME.fullmatch(f"ab.exe{char}")
+    assert not vw._SAFE_NAME.fullmatch("-x.exe")  # would look like an option
+    assert vw._SAFE_NAME.fullmatch("My Game (x64) v1.2 [it's]_#1.exe")
+
+
+def test_preload_maps_app_and_stages_boot_script(
+    local: Path, popen, checkout_exe: Path, game: Path, tmp_path: Path, monkeypatch
+) -> None:
+    sandbox_exe = tmp_path / "WindowsSandbox.exe"
+    sandbox_exe.write_bytes(b"")
+    monkeypatch.setattr(vw, "windows_sandbox_exe", lambda: sandbox_exe)
+    result = vw.launch_windows_sandbox_wsb(tmp_path / "sync", checkout_exe, preload_exe=str(game))
+    assert result.launched and len(popen) == 1
+
+    root = ET.fromstring(result.wsb_path.read_text(encoding="utf-8"))
+    folders = [{c.tag: c.text for c in f} for f in root.findall("MappedFolders/MappedFolder")]
+    staged = local / "Macrocorder" / "SandboxApp"
+    assert [(f["HostFolder"], f["SandboxFolder"]) for f in folders] == [
+        (str(staged), vw.SANDBOX_APP_DIR),
+        (str(tmp_path / "sync"), vw.SANDBOX_SYNC_DIR),
+        (str(local / "Macrocorder" / "SandboxTarget" / "Growtopia"), r"C:\Macrocorder\TargetApp"),
+    ]
+    assert all(f["ReadOnly"] == "true" for f in folders)
+    visible = [p.name.lower() for f in folders for p in Path(f["HostFolder"]).rglob("*")]
+    assert "growtopia.exe" in visible and "save.dat" not in visible  # nowhere in what the sandbox sees
+    assert str(game.parent) not in result.wsb_path.read_text(encoding="utf-8")
+    assert root.findtext("LogonCommand/Command") == r"cmd.exe /c C:\Macrocorder\App\sandbox_boot.cmd"
+    assert sorted(p.name for p in staged.iterdir()) == ["Macrocorder.exe", "sandbox_boot.cmd"]
+    assert sorted(p.name for p in staged.parent.iterdir()) == ["SandboxApp", "SandboxTarget", vw.WSB_FILE_NAME]  # no temp files
+
+    raw = (staged / "sandbox_boot.cmd").read_bytes()
+    assert raw.count(b"\n") == raw.count(b"\r\n")  # cmd.exe needs CRLF
+    text = raw.decode("ascii")
+    assert "@FOLDER@" not in text and "@EXE@" not in text
+    follower = (
+        r'start "" "C:\Macrocorder\App\Macrocorder.exe" --follower-sync --sync-dir "C:\Macrocorder\Sync" '
+        r'--macros-dir "%LOCALAPPDATA%\Macrocorder\Macros" --auto-target-exe "Growtopia.exe"'
+    )
+    copy = r'robocopy.exe" "C:\Macrocorder\TargetApp" "%APP_DIR%" /E /XF save.dat *.lock *.log log.txt GT_CrashReport.txt /A-:R'
+    start = r'start "" /D "%APP_DIR%" "%APP_DIR%\Growtopia.exe"'
+    order = [copy, "if %RC% GEQ 8 goto copy_failed", 'echo start ""', follower, "\r\n" + start, "\r\n:copy_failed"]
+    positions = [text.index(part) for part in order]
+    assert positions == sorted(positions)
+
+    # Without an app: exactly the follower-only sandbox again, and no stale script
+    result = vw.launch_windows_sandbox_wsb(tmp_path / "sync", checkout_exe, preload_exe="")
+    raw = result.wsb_path.read_text(encoding="utf-8")
+    assert "TargetApp" not in raw and "sandbox_boot" not in raw and "cmd.exe /c start" in raw
+    assert [p.name for p in staged.iterdir()] == ["Macrocorder.exe"]
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_invalid_preload_writes_and_launches_nothing(
+    local: Path, popen, checkout_exe: Path, tmp_path: Path, monkeypatch, available: bool
+) -> None:
+    monkeypatch.setattr(vw, "is_windows_sandbox_available", lambda: available)
+    result = vw.launch_windows_sandbox_wsb(tmp_path / "sync", checkout_exe, preload_exe=tmp_path / "gone.exe")
+    assert not result.launched and result.wsb_path is None and "not found" in result.app_problem
+    assert (result.enabler_path is None) == available
+    assert popen == [] and not list(local.rglob("*.wsb")) and not list(local.rglob("sandbox_boot*"))
+
+
+def test_boot_script_in_use_is_explained(
+    local: Path, popen, checkout_exe: Path, game: Path, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(vw, "is_windows_sandbox_available", lambda: True)
+    launch = lambda app: vw.launch_windows_sandbox_wsb(tmp_path / "sync", checkout_exe, preload_exe=app)  # noqa: E731
+    assert launch(game).launched
+    script = local / "Macrocorder" / "SandboxApp" / "sandbox_boot.cmd"
+    before = script.read_bytes()
+    with script.open("rb"):  # a real sharing violation
+        for app_path in (game, None):  # replacing and removing it
+            assert launch(app_path) == vw.SandboxResult(False, None, None, vw.SANDBOX_IN_USE_TEXT)
+    assert script.read_bytes() == before and len(popen) == 1
+    assert sorted(p.name for p in script.parent.parent.iterdir()) == ["SandboxApp", "SandboxTarget"]
+
+
+# ---------------------------------------------------------------------------
+# Mirroring the app on the host
+# ---------------------------------------------------------------------------
+def _snapshot(folder: Path) -> dict[str, tuple]:
+    return {
+        str(p.relative_to(folder)): (p.stat().st_mtime_ns, p.stat().st_mode, p.read_bytes() if p.is_file() else None)
+        for p in folder.rglob("*")
+    }
+
+
+@pytest.fixture
+def copies(monkeypatch) -> list[str]:
+    """Names of the files that were really copied."""
+    names: list[str] = []
+    copy2 = vw.shutil.copy2
+    monkeypatch.setattr(vw.shutil, "copy2", lambda src, dst: names.append(Path(src).name) or copy2(src, dst))
+    return names
+
+
+def test_mirror_is_incremental_and_leaves_the_source_alone(game: Path, tmp_path: Path, copies) -> None:
+    out, source = tmp_path / "out", game.parent
+    before = _snapshot(source)
+    progress = []
+    staged = vw.stage_preload_app(game, out, lambda done, total: progress.append((done, total)))
+    target = out / "SandboxTarget" / "Growtopia"
+    assert staged == target / "Growtopia.exe" and _snapshot(source) == before
+    files = {"Growtopia.exe", "SAVE.DAT.txt", "data", str(Path("data", "level.dat"))}
+    assert set(_snapshot(target)) == files
+    assert sorted(copies) == ["Growtopia.exe", "SAVE.DAT.txt", "level.dat"]
+    total = sum((target / f).stat().st_size for f in files if f != "data")
+    assert progress[0] == (0, total) and len(progress) == 3 and progress[-1][0] < total
+
+    copies.clear()
+    vw.stage_preload_app(game, out)
+    assert copies == []  # nothing changed
+
+    level = source / "data" / "level.dat"  # read-only in the source
+    level.chmod(0o666)
+    level.write_text("new level")
+    level.chmod(0o444)
+    (source / "SAVE.DAT.txt").unlink()
+    (source / "SAVE.DAT.txt").mkdir()  # a file that became a folder
+    (target / "save.dat").write_text("secret")  # must never survive in there
+    (target / "data" / "old").mkdir()
+    (target / "data" / "old" / "x").write_text("x")
+    before = _snapshot(source)
+    vw.stage_preload_app(game, out)
+    assert copies == ["level.dat"] and (target / "data" / "level.dat").read_text() == "new level"
+    assert set(_snapshot(target)) == files and (target / "SAVE.DAT.txt").is_dir()
+    assert _snapshot(source) == before
+    assert [p.name for p in (out / "SandboxTarget").iterdir()] == ["Growtopia"]  # no temp files
+
+
+def test_mirror_never_follows_links(game: Path, tmp_path: Path) -> None:
+    import _winapi
+
+    private = tmp_path / "private"
+    private.mkdir()
+    (private / "keep.txt").write_text("keep")
+    _winapi.CreateJunction(str(private), str(game.parent / "link"))
+    target = vw.stage_preload_app(game, tmp_path / "out").parent
+    assert not (target / "link").exists()
+    _winapi.CreateJunction(str(private), str(target / "planted"))
+    vw.stage_preload_app(game, tmp_path / "out")
+    assert not (target / "planted").exists() and (private / "keep.txt").exists()
+
+    vw.shutil.rmtree(target)
+    _winapi.CreateJunction(str(private), str(target))  # the mirror itself replaced by a link
+    vw.stage_preload_app(game, tmp_path / "out")
+    assert not vw._is_link(os.lstat(target)) and [p.name for p in private.iterdir()] == ["keep.txt"]
+
+
+def test_mirror_link_that_cannot_be_removed_gets_its_own_message(game: Path, tmp_path: Path, monkeypatch) -> None:
+    import _winapi
+
+    private = tmp_path / "private"
+    private.mkdir()
+    (private / "keep.txt").write_text("keep")
+    target = tmp_path / "out" / "SandboxTarget" / "Growtopia"
+    target.parent.mkdir(parents=True)
+    _winapi.CreateJunction(str(private), str(target))
+
+    def denied(_path):
+        raise PermissionError(13, "denied")
+
+    with monkeypatch.context() as m:
+        m.setattr(vw.os, "rmdir", denied)
+        with pytest.raises(vw.StagingError) as info:
+            vw.stage_preload_app(game, tmp_path / "out")
+    assert "is a link and could not be removed" in str(info.value) and str(target) in str(info.value)
+    assert [p.name for p in private.iterdir()] == ["keep.txt"]
+
+
+def test_app_profiles(game: Path, tmp_path: Path) -> None:
+    growtopia = ("save.dat", "*.lock", "*.log", "log.txt", "GT_CrashReport.txt")
+    for profile in (vw.DEFAULT_APP_PROFILE, *vw.APP_PROFILES.values(), vw.AppProfile(extra_excluded=("x",))):
+        assert {"save.dat", "*.lock", "log.txt"} <= set(vw.DEFAULT_EXCLUDED) <= set(profile.excluded)
+    assert vw.app_profile(Path("C:/x/GROWTOPIA.exe")).excluded == growtopia
+    renamed = game.with_name("Second.exe")  # started by another name: the account is still protected
+    renamed.write_bytes(b"")
+    assert vw.app_profile(renamed).excluded == growtopia
+
+    other = tmp_path / "Other" / "Other.exe"
+    other.parent.mkdir()
+    for name in ("Other.exe", "save.dat", "GT_CrashReport.txt", "a.LOG", "log.txt", "b.lock", "catalog.txt"):
+        (other.parent / name).write_text(name)
+    assert vw.app_profile(other) is vw.DEFAULT_APP_PROFILE
+    target = vw.stage_preload_app(other, tmp_path / "out").parent
+    assert sorted(p.name for p in target.iterdir()) == ["GT_CrashReport.txt", "Other.exe", "catalog.txt"]
+    assert " /XF save.dat *.lock *.log log.txt /A-:R " in vw.build_sandbox_boot_script(other)
+
+
+def test_mirror_failures_are_explained_and_launch_nothing(
+    local: Path, popen, checkout_exe: Path, game: Path, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(vw, "is_windows_sandbox_available", lambda: True)
+    wsb = local / "Macrocorder" / vw.WSB_FILE_NAME
+
+    def launch(**kwargs) -> vw.SandboxResult:
+        return vw.launch_windows_sandbox_wsb(tmp_path / "sync", checkout_exe, preload_exe=game, **kwargs)
+
+    def problem(**kwargs) -> str:
+        result = launch(**kwargs)
+        assert result == vw.SandboxResult(False, None, None, result.app_problem) and not wsb.exists()
+        assert not list((local / "Macrocorder" / "SandboxTarget").glob("*.tmp"))
+        return result.app_problem
+
+    assert launch().launched and wsb.is_file()
+    game.write_text("updated game")
+    with (local / "Macrocorder" / "SandboxTarget" / "Growtopia" / "Growtopia.exe").open("rb"):
+        assert problem() == vw.SANDBOX_IN_USE_TEXT  # a real sharing violation
+
+    real_copy = vw.shutil.copy2
+
+    def failing(exc):
+        def copy2(src, dst):
+            real_copy(src, dst)  # leaves a partial file
+            raise exc
+
+        return copy2
+
+    with monkeypatch.context() as m:
+        m.setattr(vw.shutil, "copy2", failing(OSError(28, "No space left", None, 112)))
+        assert "Not enough free disk space" in problem()
+        m.setattr(vw.shutil, "copy2", failing(PermissionError(13, "locked")))
+        assert "Close Growtopia on this PC" in problem()
+        m.setattr(vw.shutil, "copy2", failing(OSError(5, "I/O error")))
+        assert "I/O error" in problem()
+
+    cancel = threading.Event()
+    assert problem(on_progress=lambda _done, _total: cancel.set(), cancel=cancel) == "Cancelled."
+    assert len(popen) == 1
+    assert launch().launched
+
+
+def _run_boot_script(game: Path, tmp_path: Path, source: Path) -> tuple[subprocess.CompletedProcess, Path]:
+    """Run the real script with real folders; the start commands are printed instead of executed."""
+    profile = tmp_path / "vm user"
+    (profile / "Desktop").mkdir(parents=True)
+    text = vw.build_sandbox_boot_script(game).replace(vw.SANDBOX_TARGET_APP_DIR, str(source))
+    text, count = re.subn(r"(?m)^start ", "echo STARTED ", text)
+    assert count == 3  # Macrocorder and the app, or only Macrocorder after a failed copy
+    script = tmp_path / "boot.cmd"
+    script.write_text(text, encoding="ascii", newline="\r\n")
+    env = {**os.environ, "USERPROFILE": str(profile), "LOCALAPPDATA": str(profile / "Local")}
+    done = subprocess.run(
+        ["cmd.exe", "/d", "/c", str(script)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    return done, profile
+
+
+def test_boot_script_really_copies_without_account_files(game: Path, tmp_path: Path) -> None:
+    done, profile = _run_boot_script(game, tmp_path, game.parent)
+    target = profile / "Local" / "Growtopia"
+    assert done.returncode == 0, done.stdout
+    assert sorted(p.name for p in target.rglob("*") if p.is_file()) == ["Growtopia.exe", "SAVE.DAT.txt", "level.dat"]
+    (target / "data" / "level.dat").write_text("writable")
+    started = [line for line in done.stdout.splitlines() if line.startswith("STARTED")]
+    assert len(started) == 2 and started[0].endswith('--auto-target-exe "Growtopia.exe"')
+    assert started[1] == f'STARTED "" /D "{target}" "{target}\\Growtopia.exe"'
+    assert [p.name for p in (profile / "Desktop").iterdir()] == ["Launch Growtopia.cmd"]
+    assert (profile / "Desktop" / "Launch Growtopia.cmd").read_text().splitlines() == [
+        "@echo off",
+        r'start "" /D "%LOCALAPPDATA%\Growtopia" "%LOCALAPPDATA%\Growtopia\Growtopia.exe"',
+    ]
+
+
+def test_boot_script_reports_a_failed_copy(game: Path, tmp_path: Path) -> None:
+    done, profile = _run_boot_script(game, tmp_path, tmp_path / "missing")
+    assert done.returncode == 1
+    assert done.stdout.count("STARTED") == 1 and "auto-target" not in done.stdout  # only Macrocorder
+    notes = list((profile / "Desktop").iterdir())
+    assert [p.name for p in notes] == ["Growtopia was not started.txt"]
+    assert "robocopy exit code: 16" in notes[0].read_text()
 
 
 # ---------------------------------------------------------------------------
@@ -563,7 +915,7 @@ def _wait(app, condition, timeout: float = 3.0) -> None:  # noqa: F811
         time.sleep(0.005)
 
 
-def test_virtual_win_button_and_dialog_wiring(app, make_window, popen, exe: Path, monkeypatch) -> None:  # noqa: F811
+def test_virtual_win_button_and_dialog_prefill(app, make_window, exe: Path, local: Path) -> None:  # noqa: F811
     win = make_window()
     assert win.virtual_win_btn.text() == "Virtual Win" and win.virtual_win_btn.isVisible()
     win.mode_segment.setCurrentIndex(0, animate=False)
@@ -573,63 +925,302 @@ def test_virtual_win_button_and_dialog_wiring(app, make_window, popen, exe: Path
     win.virtual_win_btn.click()
     dlg = win._virtual_dialog
     assert dlg.isVisible() and dlg.exe_input.text() == ""
-    dlg.exe_input.setText(str(exe))
-    dlg.launch_btn.click()
-    assert "main window first" in dlg.launch_status.text() and popen == []
+    assert dlg.findChildren(vd.IOSCard) == [dlg.sandbox_card, dlg.follow_card]
+    assert "only sees a copy of its folder" in vd.SANDBOX_HINT and "without save.dat" in vd.SANDBOX_HINT
 
-    dlg.exe_input.clear()
+    default = local / "Growtopia" / "Growtopia.exe"
+    default.parent.mkdir(parents=True)
+    default.write_bytes(b"")
+    win.virtual_win_btn.click()
+    assert dlg.exe_input.text() == str(default)
     _pick(win, A, "Main")
-    assert dlg.exe_input.text() == rf"C:\Apps\{A:X}.exe"  # auto-filled
+    assert dlg.exe_input.text() == rf"C:\Apps\{A:X}.exe"  # the picked window replaces the default
     _pick(win, C, "Other")
+    win.virtual_win_btn.click()
     assert dlg.exe_input.text() == rf"C:\Apps\{C:X}.exe"
     dlg.exe_input.setText(f'"{exe}"')
     _pick(win, A, "Main")
     assert dlg.exe_input.text() == f'"{exe}"'  # the user's own choice stays
-
-    found: list[int] = []
-    monkeypatch.setattr(vd, "find_process_windows", lambda pid: found if pid == FakeProc.pid else [])
-    dlg.slot_segment.setCurrentIndex(2, animate=False)
-    dlg.launch_btn.click()
-    assert popen[0].args == [str(exe)] and popen[0].kwargs["env"]["USERPROFILE"].endswith("Slot_3")
-    assert win._window_watcher.is_active and not dlg.launch_btn.isEnabled()
-    win._window_watcher.poll()
-    found.append(B)
-    for _ in range(win._window_watcher.STABLE_POLLS):
-        assert win._follower_hwnds == []
-        win._window_watcher.poll()
-    assert win._follower_hwnds == [B] and not win._window_watcher.is_active
-    assert dlg.launch_btn.isEnabled() and "follows" in dlg.launch_status.text()
-
-
-@pytest.mark.parametrize("exits", [True, False])
-def test_launch_without_window_is_explained_not_retried(make_window, popen, exe, monkeypatch, exits: bool) -> None:
-    win = make_window()
-    _pick(win, A, "Main")
+    dlg.exe_input.selectAll()
+    dlg.exe_input.del_()  # typed: no app wanted
     win.virtual_win_btn.click()
-    monkeypatch.setattr(vd, "find_process_windows", lambda _pid: [])
-    win._virtual_dialog.exe_input.setText(str(exe))
-    win._virtual_dialog.launch_btn.click()
-    if exits:
-        popen[0].returncode = 0
-    else:
-        win._window_watcher._deadline = 0.0
-    win._window_watcher.poll()
-    assert "only one copy" in win._virtual_dialog.launch_status.text()
-    assert len(popen) == 1 and win._follower_hwnds == [] and not win._window_watcher.is_active
+    assert dlg.exe_input.text() == ""
 
 
-def test_launch_errors_are_shown(make_window, exe, monkeypatch) -> None:
-    def denied(*_args, **_kwargs):
-        raise OSError(22, "elevation", None, 740)
-
+def test_browse_fills_in_the_path(make_window, exe: Path, monkeypatch) -> None:
     win = make_window()
-    _pick(win, A, "Main")
     win.virtual_win_btn.click()
-    monkeypatch.setattr(vw.subprocess, "Popen", denied)
-    win._launch_virtual_app(str(exe), 1)
-    assert "administrator" in win._virtual_dialog.launch_status.text()
-    win._launch_virtual_app(r"C:\gone.exe", 1)
-    assert "not found" in win._virtual_dialog.launch_status.text()
+    dlg = win._virtual_dialog
+    answers = [exe.as_posix(), ""]
+    monkeypatch.setattr(vd.QFileDialog, "getOpenFileName", lambda *_args: (answers.pop(0), ""))
+    for _ in range(2):  # the second time cancelled
+        dlg.browse_btn.click()
+        assert dlg.exe_input.text() == str(exe)
+
+
+def test_sandbox_request_carries_the_app(app, make_window, exe: Path, monkeypatch) -> None:
+    calls = []
+    results = [
+        vw.SandboxResult(True, exe),
+        vw.SandboxResult(True, exe),
+        vw.SandboxResult(False, None, None, "That app can't be used."),
+    ]
+    monkeypatch.setattr(
+        mw, "launch_windows_sandbox_wsb", lambda sync, preload_exe, **_kw: calls.append((sync, preload_exe)) or results.pop(0)
+    )
+    win = make_window()
+    win.virtual_win_btn.click()
+    dlg = win._virtual_dialog
+    emitted = []
+    dlg.sandbox_requested.connect(emitted.append)
+
+    def click() -> None:
+        dlg.sandbox_btn.click()
+        _wait(app, dlg.sandbox_btn.isEnabled)
+
+    dlg.exe_input.setText(f'  "{exe}" ')
+    click()
+    assert "copies Game.exe" in dlg.sandbox_status.text()
+    dlg.exe_input.clear()
+    click()
+    assert "Pick Window" in dlg.sandbox_status.text()
+    click()
+    assert dlg.sandbox_status.text().startswith("That app can't be used.")
+    assert emitted == [str(exe), "", ""]
+    assert calls == [(win._sync_bridge.path.parent, path) for path in emitted]
+
+
+def test_sandbox_is_prepared_off_the_ui_thread(app, make_window, exe: Path, monkeypatch) -> None:  # noqa: F811
+    threads, release = [], threading.Event()
+
+    def launch(_sync, preload_exe, on_progress, cancel):
+        threads.append(threading.current_thread())
+        on_progress(50 * 2**20, 349 * 2**20)
+        release.wait(5)
+        raise RuntimeError("broken")
+
+    monkeypatch.setattr(mw, "launch_windows_sandbox_wsb", launch)
+    win = make_window()
+    win.virtual_win_btn.click()
+    dlg = win._virtual_dialog
+    dlg.exe_input.setText(str(exe))
+    dlg.sandbox_btn.click()
+    assert not dlg.sandbox_btn.isEnabled() and "Game.exe" in dlg.sandbox_status.text()
+    _wait(app, lambda: dlg.sandbox_status.text() == "Copying Game.exe for the sandbox: 50 of 349 MB…")
+    dlg.set_locked(True)
+    dlg.set_locked(False)  # a playback in between
+    assert not dlg.sandbox_btn.isEnabled()
+    win._launch_sandbox(str(exe))  # ignored: one at a time
+    release.set()
+    _wait(app, dlg.sandbox_btn.isEnabled)
+    assert "broken" in dlg.sandbox_status.text()
+    assert len(threads) == 1 and threads[0] is not threading.main_thread()
+
+
+def test_closing_cancels_a_prepared_sandbox(
+    app, make_window, local: Path, popen, checkout_exe: Path, game: Path, monkeypatch  # noqa: F811
+) -> None:
+    monkeypatch.setattr(vw, "is_windows_sandbox_available", lambda: True)
+    monkeypatch.setattr(vw, "resolve_sandbox_exe", lambda: checkout_exe)
+    copying, copy2 = threading.Event(), vw.shutil.copy2
+    win = make_window()
+
+    def slow(src, dst):
+        if Path(src).parent == game.parent:
+            copying.set()
+            win._sandbox_cancel.wait(5)
+        return copy2(src, dst)
+
+    monkeypatch.setattr(vw.shutil, "copy2", slow)
+    win.virtual_win_btn.click()
+    win._virtual_dialog.exe_input.setText(str(game))
+    win._virtual_dialog.sandbox_btn.click()
+    thread = win._sandbox_thread
+    assert copying.wait(5)
+    win.close()
+    assert not thread.is_alive() and popen == []
+    assert not list(local.rglob("*.wsb")) and not list(local.rglob("*.tmp"))
+
+
+# ---------------------------------------------------------------------------
+# --auto-target-exe
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def auto_window(make_window, desk, monkeypatch):  # noqa: F811
+    """A window waiting for game.exe: A is another app, B and C belong to the game."""
+    paths = {A: r"C:\Apps\Other.exe", B: r"C:\Apps\GAME.exe", C: r"C:\Apps\Game.exe"}
+    shown: list[int] = [A]
+    monkeypatch.setattr(mw, "get_window_exe_path", lambda h: paths.get(h))
+    monkeypatch.setattr(mw, "get_window_process_id", lambda h: 1)
+    monkeypatch.setattr(mw, "list_app_windows", lambda: list(shown))
+    win = make_window(auto_target_exe="game.exe")
+    win._auto_target_timer.setInterval(10**6)  # polled by the tests
+    return win, shown
+
+
+def test_auto_target_flag() -> None:
+    assert main_mod.parse_args([]).auto_target_exe is None
+    assert main_mod.parse_args(["--follower-sync", "--auto-target-exe", "My Game.exe"]).auto_target_exe == "My Game.exe"
+    assert (mw.AUTO_TARGET_POLL_MS, mw.AUTO_TARGET_TIMEOUT_SEC) == (500, 60.0)
+
+
+def test_no_auto_target_without_the_flag(make_window) -> None:
+    assert not make_window()._auto_target_timer.isActive()
+
+
+def test_auto_target_picks_a_stable_window(auto_window, desk, monkeypatch) -> None:  # noqa: F811
+    win, shown = auto_window
+    aligned = []
+    monkeypatch.setattr(win._target_overlay, "align_to_window", aligned.append)
+    poll = win._poll_auto_target
+    poll()
+    poll()
+    shown.insert(0, B)
+    poll()
+    shown.remove(B)  # a splash screen
+    poll()
+    shown.append(C)
+    desk.rects[C] = (0, 0, 0, 0)
+    poll()
+    poll()
+    desk.rects[C] = (0, 0, 800, 600)
+    desk.minimized.add(C)
+    poll()
+    poll()
+    desk.minimized.clear()
+    poll()
+    assert win._target_hwnd is None and win._auto_target_timer.isActive()
+    poll()
+    assert win._target_hwnd == C
+    assert win.toast_label.text() == f"Ghost target: Win{C:X}" and win.target_window_lbl.text() == f"Win{C:X}"
+    assert aligned == [C]
+
+
+def test_auto_target_skips_small_and_untitled_windows(auto_window, desk, monkeypatch) -> None:  # noqa: F811
+    win, shown = auto_window
+    shown.append(C)
+    titles = {C: "Game"}
+    monkeypatch.setattr(mw, "get_window_title", lambda h: titles.get(h, ""))
+    for size, title in (((199, 600), "Game"), ((800, 149), "Game"), ((800, 600), "  ")):
+        desk.rects[C], titles[C] = (0, 0, *size), title
+        win._poll_auto_target()
+        win._poll_auto_target()
+        assert win._target_hwnd is None
+    desk.rects[C], titles[C] = (0, 0, 200, 150), "Game"
+    win._poll_auto_target()
+    win._poll_auto_target()
+    assert win._target_hwnd == C
+
+
+@pytest.fixture
+def after_launcher(auto_window, desk, monkeypatch):  # noqa: F811
+    """The small launcher window B was picked; the larger C of the same exe is next."""
+
+    class Clock:
+        now = 1000.0
+        monotonic = classmethod(lambda cls: cls.now)
+
+    win, shown = auto_window
+    monkeypatch.setattr(mw, "time", Clock)
+    pids = {A: 1, B: 1, C: 1}
+    monkeypatch.setattr(mw, "get_window_process_id", pids.get)
+    win._auto_target_deadline = Clock.now + mw.AUTO_TARGET_TIMEOUT_SEC
+    shown.append(B)
+    win._poll_auto_target()
+    win._poll_auto_target()
+    assert win._target_hwnd == B and win._auto_target_timer.isActive()
+    return win, shown, pids, Clock
+
+
+def test_auto_target_switches_to_a_larger_window(after_launcher) -> None:
+    win, shown, _pids, clock = after_launcher
+    shown.insert(0, C)
+    win._poll_auto_target()
+    assert win._target_hwnd == B  # not stable yet
+    win._poll_auto_target()
+    assert win._target_hwnd == C
+    win._poll_auto_target()
+    assert win._target_hwnd == C  # never back to the smaller one
+    clock.now += mw.AUTO_TARGET_SETTLE_SEC
+    win._poll_auto_target()
+    assert win._target_hwnd == C and not win._auto_target_timer.isActive()
+
+
+def test_auto_target_stays_with_its_process_and_time(after_launcher) -> None:
+    win, shown, pids, clock = after_launcher
+    pids[C] = 2
+    shown.append(C)
+    win._poll_auto_target()
+    win._poll_auto_target()
+    assert win._target_hwnd == B  # another copy of the program
+    pids[C] = 1
+    clock.now += mw.AUTO_TARGET_SETTLE_SEC
+    win._poll_auto_target()
+    assert win._target_hwnd == B and not win._auto_target_timer.isActive()
+
+
+def test_auto_target_searches_again_when_the_launcher_closes(after_launcher, desk) -> None:  # noqa: F811
+    win, shown, pids, clock = after_launcher
+    pids[C] = 2  # the updater started the program anew
+    shown.remove(B)
+    desk.close(B)
+    clock.now += mw.AUTO_TARGET_SETTLE_SEC + 1
+    win._poll_auto_target()
+    assert win._auto_target_timer.isActive()
+    shown.append(C)
+    win._poll_auto_target()
+    win._poll_auto_target()
+    assert win._target_hwnd == C
+
+
+@pytest.mark.parametrize("follower", [False, True])
+def test_manual_pick_ends_the_watch_for_larger_windows(after_launcher, follower: bool) -> None:
+    win, shown, _pids, _clock = after_launcher
+    _pick(win, A, "Mine", follower=follower)
+    shown.append(C)
+    assert not win._auto_target_timer.isActive()
+    assert (win._target_hwnd, win._follower_hwnds) == ((B, [A]) if follower else (A, []))
+
+
+def test_auto_target_ignores_own_windows(auto_window, monkeypatch) -> None:
+    win, shown = auto_window
+    monkeypatch.setattr(mw, "get_window_process_id", lambda h: os.getpid() if h == B else 1)
+    shown[:] = [B]
+    win._poll_auto_target()
+    win._poll_auto_target()
+    assert win._target_hwnd is None
+
+
+def test_manual_pick_wins_over_auto_target(auto_window) -> None:
+    win, shown = auto_window
+    shown.append(C)
+    win._poll_auto_target()
+    _pick(win, A, "Mine")
+    assert not win._auto_target_timer.isActive() and win._target_hwnd == A
+
+
+def test_auto_target_times_out_and_stops_on_close(auto_window) -> None:
+    win, _shown = auto_window
+    win._poll_auto_target()
+    assert win._auto_target_timer.isActive()
+    win._auto_target_deadline = 0.0
+    win._poll_auto_target()
+    assert not win._auto_target_timer.isActive() and "use Pick Window" in win.toast_label.text()
+    win._auto_target_timer.start()
+    win.close()
+    assert not win._auto_target_timer.isActive()
+
+
+def test_auto_target_waits_for_the_end_of_playback(auto_window) -> None:
+    win, shown = auto_window
+    shown.append(C)
+    _pick(win, A, "Main")
+    win._current_recording = MacroRecording(events=_click(0.0, 0.5, 0.5, hold=2.0))
+    win.toggle_play()
+    win._poll_auto_target()
+    win._poll_auto_target()
+    assert win._target_hwnd == A
+    win.toggle_play()
 
 
 def test_virtual_controls_are_locked_during_playback(app, make_window) -> None:  # noqa: F811
@@ -640,21 +1231,20 @@ def test_virtual_controls_are_locked_during_playback(app, make_window) -> None: 
     win.toggle_play()
     app.processEvents()
     dlg = win._virtual_dialog
-    assert not any(b.isEnabled() for b in (win.virtual_win_btn, dlg.launch_btn, dlg.sandbox_btn))
-    win._on_virtual_window_found(B)  # opened by a launch from just before
-    assert win._follower_hwnds == [] and "during playback" in dlg.launch_status.text()
+    assert not any(b.isEnabled() for b in (win.virtual_win_btn, dlg.sandbox_btn))
     win.toggle_play()
     app.processEvents()
-    assert all(b.isEnabled() for b in (win.virtual_win_btn, dlg.launch_btn, dlg.sandbox_btn))
+    assert all(b.isEnabled() for b in (win.virtual_win_btn, dlg.sandbox_btn))
 
 
-def test_sandbox_section_explains_home_edition(make_window, popen, local: Path, monkeypatch) -> None:
+def test_sandbox_section_explains_home_edition(app, make_window, popen, local: Path, monkeypatch) -> None:
     monkeypatch.setattr(vw, "windows_sandbox_exe", lambda: local / "nope.exe")
     win = make_window()
     win.virtual_win_btn.click()
     dlg = win._virtual_dialog
     assert dlg.sandbox_status.text() == vd.SANDBOX_MISSING_TEXT and dlg.folder_btn.isHidden()
     dlg.sandbox_btn.click()
+    _wait(app, dlg.sandbox_btn.isEnabled)
     text = dlg.sandbox_status.text()
     assert vw.ENABLER_FILE_NAME in text and "Run as administrator" in text and "unofficial" in text
     assert not dlg.folder_btn.isHidden() and popen == []
