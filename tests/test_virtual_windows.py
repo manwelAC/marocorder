@@ -209,7 +209,7 @@ def test_sandbox_needs_a_current_exe(local: Path, popen, checkout_exe: Path, tmp
     monkeypatch.setattr(vw, "is_windows_sandbox_available", lambda: True)
     os.utime(checkout_exe, (1, 1))
     result = vw.launch_windows_sandbox_wsb(tmp_path / "sync", checkout_exe)
-    assert "older" in result.app_problem and not result.launched
+    assert "before the current virtual_windows.py" in result.app_problem and not result.launched
     assert result.wsb_path is None and not wsb.exists()  # no unusable file left to double-click
     checkout_exe.unlink()
     result = vw.launch_windows_sandbox_wsb(tmp_path / "sync", checkout_exe)
@@ -239,6 +239,28 @@ def test_staged_exe_is_refreshed_only_when_the_build_changed(checkout_exe: Path,
         vw.stage_sandbox_exe(checkout_exe, out)
     assert staged.read_bytes() == b"v2"
     assert [p.name for p in out.iterdir()] == ["SandboxApp"]  # no temp files
+
+
+def test_exe_in_use_is_explained_instead_of_raised(
+    local: Path, popen, checkout_exe: Path, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(vw, "is_windows_sandbox_available", lambda: True)
+    launch = lambda: vw.launch_windows_sandbox_wsb(tmp_path / "sync", checkout_exe)  # noqa: E731
+    assert launch().launched
+    newer = checkout_exe.stat().st_mtime + 10
+    os.utime(checkout_exe, (newer, newer))
+    with (local / "Macrocorder" / "SandboxApp" / "Macrocorder.exe").open("rb"):  # a real sharing violation
+        result = launch()
+    assert result == vw.SandboxResult(False, None, None, vw.SANDBOX_IN_USE_TEXT)
+    assert len(popen) == 1
+    assert launch().launched  # fine again once it is closed
+
+    def disk_full(_src, _dst):
+        raise OSError(28, "No space left")
+
+    os.utime(checkout_exe, (newer + 10, newer + 10))
+    monkeypatch.setattr(vw.shutil, "copy2", disk_full)
+    assert "No space left" in launch().app_problem and len(popen) == 2
 
 
 def test_find_process_windows_survives_errors(monkeypatch) -> None:
@@ -275,6 +297,7 @@ def bridges(tmp_path: Path) -> tuple[vw.SandboxSyncBridge, vw.SandboxSyncBridge]
     return host, follower
 
 
+SYNC_FILES = [".sandbox_sync.json", "heartbeat.json"]
 REC = MacroRecording(name="Sync", events=_click(0.0, 0.25, 0.5))
 
 
@@ -283,8 +306,9 @@ def test_sync_round_trip(bridges, tmp_path: Path) -> None:
     cfg = PlaybackConfig(speed=2.0, loop_mode=LoopMode.COUNT, loop_count=4, target_hwnd=A, follower_hwnds=(B,))
     run_id = host.publish_start(REC, cfg)
     raw = json.loads((tmp_path / ".sandbox_sync.json").read_text(encoding="utf-8"))
-    assert set(raw) == {"run_id", "playing", "host_ts", "recording", "config"}
-    assert abs(raw["host_ts"] - time.time()) < 5
+    assert set(raw) == {"run_id", "playing", "recording", "config"}
+    beat = json.loads((tmp_path / "heartbeat.json").read_text(encoding="utf-8"))
+    assert beat["run_id"] == run_id and abs(beat["host_ts"] - time.time()) < 5
     assert raw["run_id"] == run_id and raw["playing"] is True
 
     command = follower.poll()
@@ -299,7 +323,7 @@ def test_sync_round_trip(bridges, tmp_path: Path) -> None:
     command = follower.poll()
     assert command == vw.SyncCommand(run_id) and not command.is_play
     assert follower.poll() is None
-    assert [p.name for p in tmp_path.iterdir()] == [".sandbox_sync.json"]  # no temp files
+    assert sorted(p.name for p in tmp_path.iterdir()) == SYNC_FILES  # no temp files
 
 
 def test_natural_finish_lets_followers_complete_but_can_still_be_stopped(bridges) -> None:
@@ -356,8 +380,6 @@ def test_malformed_files_are_ignored(bridges) -> None:
         "[" * 100_000,
         json.dumps({**base, "run_id": 5}),
         json.dumps({**base, "playing": "yes"}),
-        json.dumps({**base, "host_ts": "soon"}),
-        json.dumps({k: v for k, v in base.items() if k != "host_ts"}),
         json.dumps({**base, "recording": None}),
         json.dumps({**base, "recording": {"events": []}}),
         json.dumps({**base, "recording": bad_recording}),
@@ -376,7 +398,7 @@ def test_second_start_with_same_size_and_time_is_noticed(bridges) -> None:
     host, follower = bridges
     ids = []
     for run_id in ("a" * 32, "b" * 32):
-        data = {"run_id": run_id, "playing": True, "host_ts": 1.5, "recording": REC.to_dict(), "config": {}}
+        data = {"run_id": run_id, "playing": True, "recording": REC.to_dict(), "config": {}}
         with host.path.open("w", encoding="utf-8") as fh:  # in place: same file, same size
             json.dump(data, fh)
         os.utime(host.path, ns=(10**18, 10**18))  # ... and same time
@@ -413,13 +435,14 @@ def test_follower_stops_when_the_heartbeat_ends(bridges, clock) -> None:
     host, follower = bridges
     run_id = host.publish_start(REC, PlaybackConfig())
     assert follower.poll().is_play
+    main_file = (host.path.read_bytes(), host.path.stat().st_mtime_ns, host.path.stat().st_ino)
     for _ in range(10):  # 15 s of a healthy host
         clock.now += vw.SYNC_HEARTBEAT_MS / 1000
         host.heartbeat()
         assert follower.poll() is None
-    data = json.loads(host.path.read_text(encoding="utf-8"))
-    assert data["playing"] is True and data["host_ts"] == clock.time()
-    assert MacroRecording.from_dict(data["recording"]).events == REC.events
+    # Heartbeats only touch their own tiny file, never the one with the recording
+    assert (host.path.read_bytes(), host.path.stat().st_mtime_ns, host.path.stat().st_ino) == main_file
+    assert json.loads(host.heartbeat_path.read_text()) == {"run_id": run_id, "host_ts": clock.time()}
 
     clock.now += vw.SYNC_HOST_TIMEOUT_SEC - 0.1  # killed: no more heartbeats
     assert follower.poll() is None
@@ -430,11 +453,15 @@ def test_follower_stops_when_the_heartbeat_ends(bridges, clock) -> None:
     assert follower.poll() is None
 
 
-def test_lost_sync_file_also_ends_the_run(bridges, clock) -> None:
+@pytest.mark.parametrize("content", [None, "", "[]", "5", '{"run_id": "another", "host_ts": 1}'])
+def test_unusable_heartbeat_also_ends_the_run(bridges, clock, content: str | None) -> None:
     host, follower = bridges
     host.publish_start(REC, PlaybackConfig())
-    follower.poll()
-    host.path.unlink()
+    assert follower.poll().is_play
+    if content is None:
+        host.heartbeat_path.unlink()
+    else:
+        host.heartbeat_path.write_text(content)
     assert follower.poll() is None
     clock.now += vw.SYNC_HOST_TIMEOUT_SEC + 0.1
     assert follower.poll().host_lost
@@ -459,9 +486,10 @@ def test_no_heartbeat_after_the_end(bridges, clock) -> None:
     host.publish_start(REC, PlaybackConfig())
     follower.poll()
     host.publish_stop(completed=True)
-    before = host.path.read_bytes()
+    before = host.heartbeat_path.read_bytes()
+    clock.now += 1.0
     host.heartbeat()
-    assert host.path.read_bytes() == before
+    assert host.heartbeat_path.read_bytes() == before
     follower.poll()
     clock.now += 60.0  # a follower finishing its own copy needs no host anymore
     assert follower.poll() is None
@@ -477,7 +505,7 @@ def test_stop_is_retried_while_the_file_is_locked(bridges, monkeypatch) -> None:
         assert host.has_pending_write
     host.flush_pending()
     assert not host.has_pending_write and not follower.poll().is_play
-    assert len(list(host.path.parent.iterdir())) == 1
+    assert sorted(p.name for p in host.path.parent.iterdir()) == SYNC_FILES
 
 
 def test_follower_recording_keeps_only_relative_positions() -> None:
@@ -729,7 +757,7 @@ def test_follower_keeps_its_data_out_of_the_sync_folder(app, make_window, tmp_pa
         assert follower._player.is_playing
         follower._save_current_macro("x")
         follower._on_emergency_stop()
-        assert [p.name for p in sync.iterdir()] == [vw.SYNC_FILE_NAME] and host.path.read_bytes() == before
+        assert sorted(p.name for p in sync.iterdir()) == SYNC_FILES and host.path.read_bytes() == before
     finally:
         follower.close()
         follower.deleteLater()

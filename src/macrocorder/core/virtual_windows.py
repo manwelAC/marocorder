@@ -35,16 +35,18 @@ from macrocorder.core.models import EventType, MacroEvent, MacroRecording, Playb
 
 SLOT_COUNT = 3
 
-SYNC_DIR_NAME = ".sync"  # inside the host's macros folder; holds nothing but the sync file
+SYNC_DIR_NAME = ".sync"  # inside the host's macros folder; holds nothing but these two files
 SYNC_FILE_NAME = ".sandbox_sync.json"
+HEARTBEAT_FILE_NAME = "heartbeat.json"
 SYNC_POLL_MS = 150
-SYNC_HEARTBEAT_MS = 1500  # how often a playing host renews host_ts
-SYNC_HOST_TIMEOUT_SEC = 5.0  # followers stop when host_ts was not renewed for this long
+SYNC_HEARTBEAT_MS = 1500  # how often a playing host renews its heartbeat
+SYNC_HOST_TIMEOUT_SEC = 5.0  # followers stop when it was not renewed for this long
 # Natural finishes are announced this much later, so that even a macro shorter than one poll
 # interval is seen (and started) by followers
 SYNC_FINISH_GRACE_MS = 500
 
 SANDBOX_STAGE_DIR_NAME = "SandboxApp"  # host folder that holds only the copied exe
+SANDBOX_IN_USE_TEXT = "Close the running Virtual Windows sandbox first, then launch again."
 WSB_FILE_NAME = "macrocorder_virtual_windows.wsb"
 ENABLER_FILE_NAME = "enable_windows_sandbox_win11_home.bat"
 SANDBOX_APP_DIR = r"C:\Macrocorder\App"
@@ -151,8 +153,9 @@ def sandbox_exe_problem(exe: Path) -> str | None:
     if not exe.is_file():
         return "Run build_exe.ps1 first: the sandbox has no Python and needs dist\\Macrocorder.exe."
     if not getattr(sys, "frozen", False) and Path(__file__).stat().st_mtime > exe.stat().st_mtime:
-        # An exe from before this feature (or an older version of it) would not follow the host
-        return "dist\\Macrocorder.exe is older than the source code. Run build_exe.ps1 again first."
+        # Not a full staleness check: it only catches builds from before this feature (or an
+        # older version of it), which would not follow the host
+        return "dist\\Macrocorder.exe was built before the current virtual_windows.py. Run build_exe.ps1 again first."
     return None
 
 
@@ -287,8 +290,16 @@ def launch_windows_sandbox_wsb(
     wsb_path: Path | None = output / WSB_FILE_NAME
     problem = sandbox_exe_problem(exe)
     if problem is None:
+        try:
+            staged = stage_sandbox_exe(exe, output)
+        except OSError as exc:
+            if isinstance(exc, PermissionError) and (output / SANDBOX_STAGE_DIR_NAME / "Macrocorder.exe").exists():
+                problem = SANDBOX_IN_USE_TEXT
+            else:
+                problem = f"Could not copy Macrocorder.exe for the sandbox: {exc}"
+    if problem is None:
         sync_dir.mkdir(parents=True, exist_ok=True)  # a missing folder keeps the sandbox from starting
-        wsb_path.write_text(build_wsb_xml(stage_sandbox_exe(exe, output), sync_dir), encoding="utf-8")
+        wsb_path.write_text(build_wsb_xml(staged, sync_dir), encoding="utf-8")
     else:
         wsb_path.unlink(missing_ok=True)  # an older file would start an unusable sandbox
         wsb_path = None
@@ -324,15 +335,16 @@ class SyncCommand:
 
 
 class SandboxSyncBridge:
-    """Shares the host's play / stop with follower instances through one file in the sync folder.
+    """Shares the host's play / stop with follower instances through small files in the sync folder.
 
     Host side: publish_start() / heartbeat() / publish_stop(). Follower side: prime() once, then
     poll(); it only ever reads, so the folder may be read-only there.
 
-    File content: {run_id, playing: true, host_ts, recording, config} while playing, {run_id,
-    playing: false} afterwards. The host renews host_ts all the time; when it stops changing, the
-    host crashed or was killed and followers stop by themselves. They measure that with their own
-    clock, since a sandbox clock can differ from the host's. A natural finish adds `completed: true`: followers then play their own
+    The sync file says {run_id, playing: true, recording, config} while playing, {run_id,
+    playing: false} afterwards. Meanwhile the host keeps renewing {run_id, host_ts} in the separate
+    heartbeat file; when that stops changing, the host crashed or was killed and followers stop by
+    themselves. They measure that with their own clock, since a sandbox clock can differ from the
+    host's. A natural finish adds `completed: true`: followers then play their own
     copy to its end (they start a little later and have their own jitter) instead of losing
     the last clicks. Stop and emergency stop don't have it and end followers at once.
     """
@@ -342,19 +354,19 @@ class SandboxSyncBridge:
 
     def __init__(self, sync_dir: Path | str) -> None:
         self.path = Path(sync_dir) / SYNC_FILE_NAME
+        self.heartbeat_path = Path(sync_dir) / HEARTBEAT_FILE_NAME
         # Host
         self._own_run_ids: set[str] = set()
         self._host_run_id: str | None = None
         self._host_state = "idle"  # idle / playing / completed / stopped
         self._pending: str | None = None  # stop that could not be written yet
-        self._body = ""  # encoded recording and config of the running playback, for heartbeats
         # Follower
         self._primed = False
         self._last_raw: bytes | None = None
         self._last_run_id: str | None = None
         self._watched_run_id: str | None = None  # run started here whose host must stay alive
-        self._watched_ts: float | None = None
-        self._watched_since = 0.0  # own monotonic time at which _watched_ts was first seen
+        self._watched_heartbeat: bytes | None = None
+        self._watched_since = 0.0  # own monotonic time at which _watched_heartbeat was first seen
 
     # --- Host ---------------------------------------------------------------
     @property
@@ -369,23 +381,19 @@ class SandboxSyncBridge:
         """Announce a playback. Raises OSError when the file can't be written."""
         run_id = uuid.uuid4().hex
         self._own_run_ids.add(run_id)
-        body = f'"recording": {json.dumps(recording.to_dict())}, "config": {json.dumps(config.to_dict())}'
-        self._write(self._playing_text(run_id, body))
-        self._body = body
+        payload = {"run_id": run_id, "playing": True, "recording": recording.to_dict(), "config": config.to_dict()}
+        self._write(self.path, json.dumps(payload))
         self._pending = None
         self._host_run_id, self._host_state = run_id, "playing"
+        self.heartbeat()
         return run_id
-
-    @staticmethod
-    def _playing_text(run_id: str, body: str) -> str:
-        return f'{{"run_id": "{run_id}", "playing": true, "host_ts": {time.time()!r}, {body}}}'
 
     def heartbeat(self) -> None:
         """Tell followers that this host is still alive; call every SYNC_HEARTBEAT_MS."""
         if self._host_state != "playing":
             return
         try:
-            self._write(self._playing_text(self._host_run_id, self._body))
+            self._write(self.heartbeat_path, json.dumps({"run_id": self._host_run_id, "host_ts": time.time()}))
         except OSError:
             pass  # followers tolerate a few missed ones
 
@@ -402,7 +410,6 @@ class SandboxSyncBridge:
         if completed:
             payload["completed"] = True
         self._host_state = "completed" if completed else "stopped"
-        self._body = ""
         self._pending = json.dumps(payload)
         self.flush_pending()
 
@@ -411,19 +418,19 @@ class SandboxSyncBridge:
         if self._pending is None:
             return
         try:
-            self._write(self._pending)
+            self._write(self.path, self._pending)
         except OSError:
             return
         self._pending = None
 
-    def _write(self, text: str) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(f".sandbox_sync.{os.getpid()}.tmp")
+    def _write(self, path: Path, text: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".sandbox_sync.{os.getpid()}.tmp")
         try:
             tmp.write_text(text, encoding="utf-8")
             for attempt in range(self.WRITE_ATTEMPTS):
                 try:
-                    os.replace(tmp, self.path)
+                    os.replace(tmp, path)
                     return
                 except PermissionError:
                     # Windows refuses while a follower has the file open for its short read
@@ -445,10 +452,19 @@ class SandboxSyncBridge:
         """The host's newest instruction, or None. Unusable files are ignored."""
         command = self._read_command()
         if command is None and self._watched_run_id is not None:
+            self._check_heartbeat()
             if time.monotonic() - self._watched_since > SYNC_HOST_TIMEOUT_SEC:
                 command = SyncCommand(self._watched_run_id, host_lost=True)
                 self._watched_run_id = None
         return command
+
+    def _check_heartbeat(self) -> None:
+        try:
+            raw = self.heartbeat_path.read_bytes()
+            if raw != self._watched_heartbeat and json.loads(raw)["run_id"] == self._watched_run_id:
+                self._watched_heartbeat, self._watched_since = raw, time.monotonic()
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            pass  # counts as no heartbeat
 
     def _read_command(self) -> SyncCommand | None:
         # Compares the content, not the file times: those are unreliable on sandbox mapped folders
@@ -469,7 +485,6 @@ class SandboxSyncBridge:
             run_id, playing = data["run_id"], data["playing"]
             if not isinstance(run_id, str) or not run_id or not isinstance(playing, bool):
                 return None
-            host_ts = float(data["host_ts"]) if playing else None
             is_own = run_id in self._own_run_ids
             fresh_start = was_primed and playing and run_id != self._last_run_id and not is_own
             command = self._parse_start(run_id, data) if fresh_start else None
@@ -478,14 +493,12 @@ class SandboxSyncBridge:
         self._last_run_id = run_id
 
         if command is not None:
-            self._watched_run_id, self._watched_ts = run_id, host_ts
+            self._watched_run_id, self._watched_heartbeat = run_id, None
             self._watched_since = time.monotonic()
         elif not playing:
             self._watched_run_id = None
             if was_primed and not is_own and data.get("completed") is not True:
                 return SyncCommand(run_id)
-        elif run_id == self._watched_run_id and host_ts != self._watched_ts:
-            self._watched_ts, self._watched_since = host_ts, time.monotonic()
         return command
 
     @staticmethod
