@@ -21,8 +21,8 @@ from macrocorder.ui.window_drag import ScreenChangeSizeGuard, start_system_move
 
 SANDBOX_HINT = (
     "Boots an isolated Windows VM with Macrocorder in follower mode. The app chosen below is copied into the "
-    "VM's %LOCALAPPDATA% and started there. The VM can read its folder on this PC but not change it, and save.dat is not "
-    "copied, so your account here stays untouched."
+    "VM's %LOCALAPPDATA% and started there. The VM only sees a copy of its folder without save.dat, so your "
+    "account here stays untouched."
 )
 SANDBOX_READY_TEXT = "WindowsSandbox.exe is ready."
 SANDBOX_MISSING_TEXT = (
@@ -55,6 +55,8 @@ class VirtualWindowDialog(QWidget):
         self._theme = theme
         self._drag_offset: QPoint | None = None
         self._auto_path = ""
+        self._locked = False
+        self._busy = False
         self._user_path = False  # the user typed or browsed (or cleared) the path
         self._wrapped: list[QLabel] = []
 
@@ -174,7 +176,22 @@ class VirtualWindowDialog(QWidget):
 
     def set_locked(self, locked: bool) -> None:
         """Playback has fixed windows, so nothing may be launched until it stops."""
-        self.sandbox_btn.setEnabled(not locked)
+        self._locked = locked
+        self._sync_enabled()
+
+    def _sync_enabled(self) -> None:
+        self.sandbox_btn.setEnabled(not self._locked and not self._busy)
+
+    def show_sandbox_busy(self, text: str) -> None:
+        """A launch is being prepared; show_sandbox_result() or show_sandbox_error() ends that."""
+        self._busy = True
+        self._sync_enabled()
+        self.show_sandbox_text(text)
+
+    def show_sandbox_error(self, text: str) -> None:
+        self._busy = False
+        self._sync_enabled()
+        self.show_sandbox_text(text)
 
     def set_follow_host(self, on: bool) -> None:
         """Show the state without reporting it back as a user action."""
@@ -187,9 +204,12 @@ class VirtualWindowDialog(QWidget):
         self.show_sandbox_text(SANDBOX_READY_TEXT if available else SANDBOX_MISSING_TEXT)
 
     def show_sandbox_result(self, result: SandboxResult, preload_name: str = "") -> None:
+        self._busy = False
+        self._sync_enabled()
         if result.launched:
             steps = (
-                f"It copies and opens {preload_name}, and Macrocorder in there targets its window; then play here."
+                f"It first copies {preload_name}, then opens it, and Macrocorder in there targets its window; "
+                "then play here."
                 if preload_name
                 else "Inside it, open your app and choose Pick Window in Macrocorder; then play here."
             )

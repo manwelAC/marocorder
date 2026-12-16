@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -309,6 +310,10 @@ def test_validate_preload_rejects_files(local: Path, game: Path, monkeypatch) ->
         path.parent.mkdir(parents=True)
         path.write_bytes(b"")
         assert "Macrocorder already runs" in error(path)
+    mirrored = local / "Macrocorder" / "SandboxTarget" / "Growtopia" / "Growtopia.exe"
+    mirrored.parent.mkdir(parents=True)
+    mirrored.write_bytes(b"")
+    assert "own copy" in error(mirrored)
 
 
 def test_validate_preload_rejects_shared_folders(local: Path, tmp_path: Path, monkeypatch) -> None:
@@ -376,12 +381,15 @@ def test_preload_maps_app_and_stages_boot_script(
     assert [(f["HostFolder"], f["SandboxFolder"]) for f in folders] == [
         (str(staged), vw.SANDBOX_APP_DIR),
         (str(tmp_path / "sync"), vw.SANDBOX_SYNC_DIR),
-        (str(game.parent), r"C:\Macrocorder\TargetApp"),
+        (str(local / "Macrocorder" / "SandboxTarget" / "Growtopia"), r"C:\Macrocorder\TargetApp"),
     ]
     assert all(f["ReadOnly"] == "true" for f in folders)
+    visible = [p.name.lower() for f in folders for p in Path(f["HostFolder"]).rglob("*")]
+    assert "growtopia.exe" in visible and "save.dat" not in visible  # nowhere in what the sandbox sees
+    assert str(game.parent) not in result.wsb_path.read_text(encoding="utf-8")
     assert root.findtext("LogonCommand/Command") == r"cmd.exe /c C:\Macrocorder\App\sandbox_boot.cmd"
     assert sorted(p.name for p in staged.iterdir()) == ["Macrocorder.exe", "sandbox_boot.cmd"]
-    assert sorted(p.name for p in staged.parent.iterdir()) == ["SandboxApp", vw.WSB_FILE_NAME]  # no temp files
+    assert sorted(p.name for p in staged.parent.iterdir()) == ["SandboxApp", "SandboxTarget", vw.WSB_FILE_NAME]  # no temp files
 
     raw = (staged / "sandbox_boot.cmd").read_bytes()
     assert raw.count(b"\n") == raw.count(b"\r\n")  # cmd.exe needs CRLF
@@ -393,7 +401,7 @@ def test_preload_maps_app_and_stages_boot_script(
     )
     copy = r'robocopy.exe" "C:\Macrocorder\TargetApp" "%APP_DIR%" /E /XF save.dat log.txt GT_CrashReport.txt *.lock /A-:R'
     start = r'start "" /D "%APP_DIR%" "%APP_DIR%\Growtopia.exe"'
-    order = [follower, copy, "if %RC% GEQ 8 goto copy_failed", 'echo start ""', "\r\n" + start, "\r\n:copy_failed"]
+    order = [copy, "if %RC% GEQ 8 goto copy_failed", 'echo start ""', follower, "\r\n" + start, "\r\n:copy_failed"]
     positions = [text.index(part) for part in order]
     assert positions == sorted(positions)
 
@@ -427,7 +435,122 @@ def test_boot_script_in_use_is_explained(
         for app_path in (game, None):  # replacing and removing it
             assert launch(app_path) == vw.SandboxResult(False, None, None, vw.SANDBOX_IN_USE_TEXT)
     assert script.read_bytes() == before and len(popen) == 1
-    assert sorted(p.name for p in script.parent.parent.iterdir()) == ["SandboxApp"]
+    assert sorted(p.name for p in script.parent.parent.iterdir()) == ["SandboxApp", "SandboxTarget"]
+
+
+# ---------------------------------------------------------------------------
+# Mirroring the app on the host
+# ---------------------------------------------------------------------------
+def _snapshot(folder: Path) -> dict[str, tuple]:
+    return {
+        str(p.relative_to(folder)): (p.stat().st_mtime_ns, p.stat().st_mode, p.read_bytes() if p.is_file() else None)
+        for p in folder.rglob("*")
+    }
+
+
+@pytest.fixture
+def copies(monkeypatch) -> list[str]:
+    """Names of the files that were really copied."""
+    names: list[str] = []
+    copy2 = vw.shutil.copy2
+    monkeypatch.setattr(vw.shutil, "copy2", lambda src, dst: names.append(Path(src).name) or copy2(src, dst))
+    return names
+
+
+def test_mirror_is_incremental_and_leaves_the_source_alone(game: Path, tmp_path: Path, copies) -> None:
+    out, source = tmp_path / "out", game.parent
+    before = _snapshot(source)
+    progress = []
+    staged = vw.stage_preload_app(game, out, lambda done, total: progress.append((done, total)))
+    target = out / "SandboxTarget" / "Growtopia"
+    assert staged == target / "Growtopia.exe" and _snapshot(source) == before
+    files = {"Growtopia.exe", "SAVE.DAT.txt", "data", str(Path("data", "level.dat"))}
+    assert set(_snapshot(target)) == files
+    assert sorted(copies) == ["Growtopia.exe", "SAVE.DAT.txt", "level.dat"]
+    total = sum((target / f).stat().st_size for f in files if f != "data")
+    assert progress[0] == (0, total) and len(progress) == 3 and progress[-1][0] < total
+
+    copies.clear()
+    vw.stage_preload_app(game, out)
+    assert copies == []  # nothing changed
+
+    level = source / "data" / "level.dat"  # read-only in the source
+    level.chmod(0o666)
+    level.write_text("new level")
+    level.chmod(0o444)
+    (source / "SAVE.DAT.txt").unlink()
+    (source / "SAVE.DAT.txt").mkdir()  # a file that became a folder
+    (target / "save.dat").write_text("secret")  # must never survive in there
+    (target / "data" / "old").mkdir()
+    (target / "data" / "old" / "x").write_text("x")
+    before = _snapshot(source)
+    vw.stage_preload_app(game, out)
+    assert copies == ["level.dat"] and (target / "data" / "level.dat").read_text() == "new level"
+    assert set(_snapshot(target)) == files and (target / "SAVE.DAT.txt").is_dir()
+    assert _snapshot(source) == before
+    assert [p.name for p in (out / "SandboxTarget").iterdir()] == ["Growtopia"]  # no temp files
+
+
+def test_mirror_never_follows_links(game: Path, tmp_path: Path) -> None:
+    import _winapi
+
+    private = tmp_path / "private"
+    private.mkdir()
+    (private / "keep.txt").write_text("keep")
+    _winapi.CreateJunction(str(private), str(game.parent / "link"))
+    target = vw.stage_preload_app(game, tmp_path / "out").parent
+    assert not (target / "link").exists()
+    _winapi.CreateJunction(str(private), str(target / "planted"))
+    vw.stage_preload_app(game, tmp_path / "out")
+    assert not (target / "planted").exists() and (private / "keep.txt").exists()
+
+    vw.shutil.rmtree(target)
+    _winapi.CreateJunction(str(private), str(target))  # the mirror itself replaced by a link
+    vw.stage_preload_app(game, tmp_path / "out")
+    assert not target.is_junction() and [p.name for p in private.iterdir()] == ["keep.txt"]
+
+
+def test_mirror_failures_are_explained_and_launch_nothing(
+    local: Path, popen, checkout_exe: Path, game: Path, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(vw, "is_windows_sandbox_available", lambda: True)
+    wsb = local / "Macrocorder" / vw.WSB_FILE_NAME
+
+    def launch(**kwargs) -> vw.SandboxResult:
+        return vw.launch_windows_sandbox_wsb(tmp_path / "sync", checkout_exe, preload_exe=game, **kwargs)
+
+    def problem(**kwargs) -> str:
+        result = launch(**kwargs)
+        assert result == vw.SandboxResult(False, None, None, result.app_problem) and not wsb.exists()
+        assert not list((local / "Macrocorder" / "SandboxTarget").glob("*.tmp"))
+        return result.app_problem
+
+    assert launch().launched and wsb.is_file()
+    game.write_text("updated game")
+    with (local / "Macrocorder" / "SandboxTarget" / "Growtopia" / "Growtopia.exe").open("rb"):
+        assert problem() == vw.SANDBOX_IN_USE_TEXT  # a real sharing violation
+
+    real_copy = vw.shutil.copy2
+
+    def failing(exc):
+        def copy2(src, dst):
+            real_copy(src, dst)  # leaves a partial file
+            raise exc
+
+        return copy2
+
+    with monkeypatch.context() as m:
+        m.setattr(vw.shutil, "copy2", failing(OSError(28, "No space left", None, 112)))
+        assert "Not enough free disk space" in problem()
+        m.setattr(vw.shutil, "copy2", failing(PermissionError(13, "locked")))
+        assert "Close Growtopia on this PC" in problem()
+        m.setattr(vw.shutil, "copy2", failing(OSError(5, "I/O error")))
+        assert "I/O error" in problem()
+
+    cancel = threading.Event()
+    assert problem(on_progress=lambda _done, _total: cancel.set(), cancel=cancel) == "Cancelled."
+    assert len(popen) == 1
+    assert launch().launched
 
 
 def _run_boot_script(game: Path, tmp_path: Path, source: Path) -> tuple[subprocess.CompletedProcess, Path]:
@@ -436,7 +559,7 @@ def _run_boot_script(game: Path, tmp_path: Path, source: Path) -> tuple[subproce
     (profile / "Desktop").mkdir(parents=True)
     text = vw.build_sandbox_boot_script(game).replace(vw.SANDBOX_TARGET_APP_DIR, str(source))
     text, count = re.subn(r"(?m)^start ", "echo STARTED ", text)
-    assert count == 2
+    assert count == 3  # Macrocorder and the app, or only Macrocorder after a failed copy
     script = tmp_path / "boot.cmd"
     script.write_text(text, encoding="ascii", newline="\r\n")
     env = {**os.environ, "USERPROFILE": str(profile), "LOCALAPPDATA": str(profile / "Local")}
@@ -458,7 +581,7 @@ def test_boot_script_really_copies_without_account_files(game: Path, tmp_path: P
     assert sorted(p.name for p in target.rglob("*") if p.is_file()) == ["Growtopia.exe", "SAVE.DAT.txt", "level.dat"]
     (target / "data" / "level.dat").write_text("writable")
     started = [line for line in done.stdout.splitlines() if line.startswith("STARTED")]
-    assert started[0].endswith('--auto-target-exe "Growtopia.exe"')
+    assert len(started) == 2 and started[0].endswith('--auto-target-exe "Growtopia.exe"')
     assert started[1] == f'STARTED "" /D "{target}" "{target}\\Growtopia.exe"'
     assert [p.name for p in (profile / "Desktop").iterdir()] == ["Launch Growtopia.cmd"]
     assert (profile / "Desktop" / "Launch Growtopia.cmd").read_text().splitlines() == [
@@ -470,7 +593,7 @@ def test_boot_script_really_copies_without_account_files(game: Path, tmp_path: P
 def test_boot_script_reports_a_failed_copy(game: Path, tmp_path: Path) -> None:
     done, profile = _run_boot_script(game, tmp_path, tmp_path / "missing")
     assert done.returncode == 1
-    assert done.stdout.count("STARTED") == 1  # only Macrocorder
+    assert done.stdout.count("STARTED") == 1 and "auto-target" not in done.stdout  # only Macrocorder
     notes = list((profile / "Desktop").iterdir())
     assert [p.name for p in notes] == ["Growtopia was not started.txt"]
     assert "robocopy exit code: 16" in notes[0].read_text()
@@ -763,7 +886,7 @@ def test_virtual_win_button_and_dialog_prefill(app, make_window, exe: Path, loca
     dlg = win._virtual_dialog
     assert dlg.isVisible() and dlg.exe_input.text() == ""
     assert dlg.findChildren(vd.IOSCard) == [dlg.sandbox_card, dlg.follow_card]
-    assert "can read its folder" in vd.SANDBOX_HINT and "save.dat is not copied" in vd.SANDBOX_HINT
+    assert "only sees a copy of its folder without save.dat" in vd.SANDBOX_HINT
 
     default = local / "Growtopia" / "Growtopia.exe"
     default.parent.mkdir(parents=True)
@@ -795,7 +918,7 @@ def test_browse_fills_in_the_path(make_window, exe: Path, monkeypatch) -> None:
         assert dlg.exe_input.text() == str(exe)
 
 
-def test_sandbox_request_carries_the_app(make_window, exe: Path, monkeypatch) -> None:
+def test_sandbox_request_carries_the_app(app, make_window, exe: Path, monkeypatch) -> None:
     calls = []
     results = [
         vw.SandboxResult(True, exe),
@@ -803,23 +926,80 @@ def test_sandbox_request_carries_the_app(make_window, exe: Path, monkeypatch) ->
         vw.SandboxResult(False, None, None, "That app can't be used."),
     ]
     monkeypatch.setattr(
-        mw, "launch_windows_sandbox_wsb", lambda sync, preload_exe: calls.append((sync, preload_exe)) or results.pop(0)
+        mw, "launch_windows_sandbox_wsb", lambda sync, preload_exe, **_kw: calls.append((sync, preload_exe)) or results.pop(0)
     )
     win = make_window()
     win.virtual_win_btn.click()
     dlg = win._virtual_dialog
     emitted = []
     dlg.sandbox_requested.connect(emitted.append)
+
+    def click() -> None:
+        dlg.sandbox_btn.click()
+        _wait(app, dlg.sandbox_btn.isEnabled)
+
     dlg.exe_input.setText(f'  "{exe}" ')
-    dlg.sandbox_btn.click()
-    assert "opens Game.exe" in dlg.sandbox_status.text()
+    click()
+    assert "copies Game.exe" in dlg.sandbox_status.text()
     dlg.exe_input.clear()
-    dlg.sandbox_btn.click()
+    click()
     assert "Pick Window" in dlg.sandbox_status.text()
-    dlg.sandbox_btn.click()
+    click()
     assert dlg.sandbox_status.text().startswith("That app can't be used.")
     assert emitted == [str(exe), "", ""]
     assert calls == [(win._sync_bridge.path.parent, path) for path in emitted]
+
+
+def test_sandbox_is_prepared_off_the_ui_thread(app, make_window, exe: Path, monkeypatch) -> None:  # noqa: F811
+    threads, release = [], threading.Event()
+
+    def launch(_sync, preload_exe, on_progress, cancel):
+        threads.append(threading.current_thread())
+        on_progress(50 * 2**20, 349 * 2**20)
+        release.wait(5)
+        raise RuntimeError("broken")
+
+    monkeypatch.setattr(mw, "launch_windows_sandbox_wsb", launch)
+    win = make_window()
+    win.virtual_win_btn.click()
+    dlg = win._virtual_dialog
+    dlg.exe_input.setText(str(exe))
+    dlg.sandbox_btn.click()
+    assert not dlg.sandbox_btn.isEnabled() and "Game.exe" in dlg.sandbox_status.text()
+    _wait(app, lambda: dlg.sandbox_status.text() == "Copying Game.exe for the sandbox: 50 of 349 MB…")
+    dlg.set_locked(True)
+    dlg.set_locked(False)  # a playback in between
+    assert not dlg.sandbox_btn.isEnabled()
+    win._launch_sandbox(str(exe))  # ignored: one at a time
+    release.set()
+    _wait(app, dlg.sandbox_btn.isEnabled)
+    assert "broken" in dlg.sandbox_status.text()
+    assert len(threads) == 1 and threads[0] is not threading.main_thread()
+
+
+def test_closing_cancels_a_prepared_sandbox(
+    app, make_window, local: Path, popen, checkout_exe: Path, game: Path, monkeypatch  # noqa: F811
+) -> None:
+    monkeypatch.setattr(vw, "is_windows_sandbox_available", lambda: True)
+    monkeypatch.setattr(vw, "resolve_sandbox_exe", lambda: checkout_exe)
+    copying, copy2 = threading.Event(), vw.shutil.copy2
+    win = make_window()
+
+    def slow(src, dst):
+        if Path(src).parent == game.parent:
+            copying.set()
+            win._sandbox_cancel.wait(5)
+        return copy2(src, dst)
+
+    monkeypatch.setattr(vw.shutil, "copy2", slow)
+    win.virtual_win_btn.click()
+    win._virtual_dialog.exe_input.setText(str(game))
+    win._virtual_dialog.sandbox_btn.click()
+    thread = win._sandbox_thread
+    assert copying.wait(5)
+    win.close()
+    assert not thread.is_alive() and popen == []
+    assert not list(local.rglob("*.wsb")) and not list(local.rglob("*.tmp"))
 
 
 # ---------------------------------------------------------------------------
@@ -931,13 +1111,14 @@ def test_virtual_controls_are_locked_during_playback(app, make_window) -> None: 
     assert all(b.isEnabled() for b in (win.virtual_win_btn, dlg.sandbox_btn))
 
 
-def test_sandbox_section_explains_home_edition(make_window, popen, local: Path, monkeypatch) -> None:
+def test_sandbox_section_explains_home_edition(app, make_window, popen, local: Path, monkeypatch) -> None:
     monkeypatch.setattr(vw, "windows_sandbox_exe", lambda: local / "nope.exe")
     win = make_window()
     win.virtual_win_btn.click()
     dlg = win._virtual_dialog
     assert dlg.sandbox_status.text() == vd.SANDBOX_MISSING_TEXT and dlg.folder_btn.isHidden()
     dlg.sandbox_btn.click()
+    _wait(app, dlg.sandbox_btn.isEnabled)
     text = dlg.sandbox_status.text()
     assert vw.ENABLER_FILE_NAME in text and "Run as administrator" in text and "unofficial" in text
     assert not dlg.folder_btn.isHidden() and popen == []

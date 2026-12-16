@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -48,6 +49,7 @@ from macrocorder.core.virtual_windows import (
     SYNC_FINISH_GRACE_MS,
     SYNC_HEARTBEAT_MS,
     SYNC_POLL_MS,
+    SandboxResult,
     SandboxSyncBridge,
     SyncCommand,
     app_data_root,
@@ -145,6 +147,8 @@ class EngineSignals(QObject):
     play_finished = Signal(bool)
     play_target_lost = Signal(str)  # STOP_TARGET_* reason when Ghost BG aborts by itself
     play_inactive_targets = Signal(object)  # HWNDs currently skipped while Ghost BG keeps playing
+    sandbox_progress = Signal(str)
+    sandbox_finished = Signal(object, str)  # SandboxResult or error text, name of the preloaded app
     hotkey_toggle_record = Signal()
     hotkey_toggle_play = Signal()
     hotkey_emergency_stop = Signal()
@@ -218,6 +222,8 @@ class MacrocorderWindow(QWidget):
 
         # Virtual windows: Windows Sandbox launched from the dialog, and host -> follower sync
         self._virtual_dialog: VirtualWindowDialog | None = None
+        self._sandbox_thread: threading.Thread | None = None  # prepares a launch
+        self._sandbox_cancel = threading.Event()
         self._follower_sync = follower_sync  # --follower-sync: on for this session, not saved
         self._follow_host = False
         self._following_run = False  # the current playback was started by the host
@@ -289,6 +295,8 @@ class MacrocorderWindow(QWidget):
         self._signals.play_finished.connect(self._ui_on_play_finished)
         self._signals.play_target_lost.connect(self._ui_on_play_target_lost)
         self._signals.play_inactive_targets.connect(self._ui_on_play_inactive_targets)
+        self._signals.sandbox_progress.connect(self._ui_on_sandbox_progress)
+        self._signals.sandbox_finished.connect(self._ui_on_sandbox_finished)
         self._signals.hotkey_toggle_record.connect(self._on_hotkey_record)
         self._signals.hotkey_toggle_play.connect(self._on_hotkey_play)
         self._signals.hotkey_emergency_stop.connect(self._on_emergency_stop)
@@ -1192,14 +1200,54 @@ class MacrocorderWindow(QWidget):
 
     def _launch_sandbox(self, preload_exe_path: str) -> None:
         dialog = self._virtual_dialog
-        if dialog is None or self._targets_locked():
+        if dialog is None or self._sandbox_thread is not None or self._targets_locked():
             return
+        name = Path(preload_exe_path).name if preload_exe_path else ""
+        dialog.show_sandbox_busy(f"Preparing {name or 'Macrocorder'} for the sandbox…")
+        self._sandbox_thread = threading.Thread(
+            target=self._bg_launch_sandbox, args=(preload_exe_path, name), name="SandboxLaunch", daemon=True
+        )
+        self._sandbox_thread.start()
+
+    def _bg_launch_sandbox(self, preload_exe_path: str, name: str) -> None:
+        """Worker thread: copying an app can take minutes the first time."""
+        last_report = 0.0
+
+        def report(done: int, total: int) -> None:
+            nonlocal last_report
+            now = time.monotonic()
+            if now - last_report >= 0.2 and not self._sandbox_cancel.is_set():
+                last_report = now
+                mb = 1024 * 1024
+                self._signals.sandbox_progress.emit(
+                    f"Copying {name} for the sandbox: {done // mb} of {max(1, total // mb)} MB…"
+                )
+
+        outcome: SandboxResult | str
         try:
-            result = launch_windows_sandbox_wsb(self._sync_bridge.path.parent, preload_exe=preload_exe_path)
-        except OSError as exc:
-            dialog.show_sandbox_text(f"Could not prepare Windows Sandbox: {exc}")
+            outcome = launch_windows_sandbox_wsb(
+                self._sync_bridge.path.parent,
+                preload_exe=preload_exe_path,
+                on_progress=report,
+                cancel=self._sandbox_cancel,
+            )
+        except Exception as exc:  # anything else would leave the dialog waiting forever
+            outcome = f"Could not prepare Windows Sandbox: {exc}"
+        if not self._sandbox_cancel.is_set():
+            self._signals.sandbox_finished.emit(outcome, name)
+
+    def _ui_on_sandbox_progress(self, text: str) -> None:
+        if self._virtual_dialog is not None and self._sandbox_thread is not None:
+            self._virtual_dialog.show_sandbox_busy(text)
+
+    def _ui_on_sandbox_finished(self, outcome: SandboxResult | str, name: str) -> None:
+        self._sandbox_thread = None
+        if self._virtual_dialog is None:
             return
-        dialog.show_sandbox_result(result, Path(preload_exe_path).name if preload_exe_path else "")
+        if isinstance(outcome, SandboxResult):
+            self._virtual_dialog.show_sandbox_result(outcome, name)
+        else:
+            self._virtual_dialog.show_sandbox_error(outcome)
 
     def _on_follow_host_toggled(self, on: bool) -> None:
         """The user's own choice, so it is saved (unlike --follower-sync)."""
@@ -1916,6 +1964,9 @@ class MacrocorderWindow(QWidget):
             self._publish_host_stop(completed=True)
         self._sync_timer.stop()
         self._auto_target_timer.stop()
+        self._sandbox_cancel.set()  # no sandbox may open after Macrocorder was closed
+        if self._sandbox_thread is not None:
+            self._sandbox_thread.join(timeout=2.0)
         if self._virtual_dialog is not None:
             self._virtual_dialog.close()
         if self._hotkeys is not None:

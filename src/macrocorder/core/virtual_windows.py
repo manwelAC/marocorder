@@ -1,12 +1,13 @@
 """Virtual windows: Windows Sandbox files and host/follower sync.
 
 Nothing here touches another process, and the Windows Sandbox enabler script is written but
-never run. The optional app to preload is started inside the sandbox only: the host shares its
-folder read-only and the boot script copies it there, leaving out save.dat.
+never run. The optional app to preload is started inside the sandbox only. The sandbox never sees
+the app's real folder: the host mirrors it without save.dat and shares that copy, read-only.
 """
 
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
@@ -15,10 +16,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from dataclasses import dataclass, replace
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any
 
@@ -36,12 +40,15 @@ SYNC_FINISH_GRACE_MS = 500
 
 SANDBOX_STAGE_DIR_NAME = "SandboxApp"  # host folder that holds only the copied exe and the boot script
 SANDBOX_BOOT_NAME = "sandbox_boot.cmd"
+SANDBOX_TARGET_STAGE_DIR_NAME = "SandboxTarget"  # host folder with the copies of apps to preload
+# Account, log and lock files that never get into the sandbox
+PRELOAD_EXCLUDED = ("save.dat", "log.txt", "GT_CrashReport.txt", "*.lock")
 SANDBOX_IN_USE_TEXT = "Close the running Virtual Windows sandbox first, then launch again."
 WSB_FILE_NAME = "macrocorder_virtual_windows.wsb"
 ENABLER_FILE_NAME = "enable_windows_sandbox_win11_home.bat"
 SANDBOX_APP_DIR = r"C:\Macrocorder\App"
 SANDBOX_SYNC_DIR = r"C:\Macrocorder\Sync"
-SANDBOX_TARGET_APP_DIR = r"C:\Macrocorder\TargetApp"  # read-only original of the app to preload
+SANDBOX_TARGET_APP_DIR = r"C:\Macrocorder\TargetApp"  # read-only copy of the app to preload
 # The follower's own, unmapped macros folder: it creates and saves there, so it must be writable
 SANDBOX_MACROS_DIR = r"%LOCALAPPDATA%\Macrocorder\Macros"
 
@@ -99,7 +106,7 @@ def _shared_folders() -> list[Path]:
 def validate_preload_exe(exe_path: Path | str | None) -> tuple[Path | None, str | None]:
     """(resolved exe, None), (None, what is wrong with it) or (None, None) when nothing was chosen.
 
-    The whole folder of the exe becomes visible in the sandbox, so it has to be the app's own one.
+    The whole folder of the exe is copied for the sandbox, so it has to be the app's own one.
     """
     text = str(exe_path or "").strip()
     if not text:
@@ -111,6 +118,7 @@ def validate_preload_exe(exe_path: Path | str | None) -> tuple[Path | None, str 
         own = {resolve_sandbox_exe(), (app_data_root() / SANDBOX_STAGE_DIR_NAME / "Macrocorder.exe").resolve()}
         windows = Path(os.environ.get("SystemRoot") or r"C:\Windows").resolve()
         shared = _shared_folders()
+        own_data = app_data_root().resolve()
     except (OSError, ValueError) as exc:  # ValueError: a null character, for example
         return None, f"Can't use this app to preload: {exc}"
     if exe.suffix.lower() != ".exe":
@@ -118,9 +126,11 @@ def validate_preload_exe(exe_path: Path | str | None) -> tuple[Path | None, str 
     if exe in own or exe.name.lower() == "macrocorder.exe":
         return None, "Macrocorder already runs in the sandbox. Pick the app it should control."
     folder = exe.parent
+    if folder.is_relative_to(own_data):
+        return None, "This is Macrocorder's own copy for the sandbox. Pick the original app."
     if folder == folder.parent or folder.is_relative_to(windows) or any(s.is_relative_to(folder) for s in shared):
         return None, (
-            f"{folder} is not a dedicated app folder, and the sandbox would see all of it. "
+            f"{folder} is not a dedicated app folder, and all of it would be copied. "
             "Pick an app that has a folder of its own, or leave the field empty."
         )
     for name in (folder.name, exe.name):
@@ -212,11 +222,10 @@ set "APP_DIR=%LOCALAPPDATA%\@FOLDER@"
 set "LAUNCHER=%USERPROFILE%\Desktop\Launch @FOLDER@.cmd"
 set "ERROR_NOTE=%USERPROFILE%\Desktop\@FOLDER@ was not started.txt"
 
-@FOLLOWER@ --auto-target-exe "@EXE@"
-
-rem The app gets a writable copy of its folder, without the account and log files of the host.
+rem The app gets a writable copy of its folder. The host left out account and log files already;
+rem /XF is a second guard.
 rem /R and /W: the default is to retry an unreadable file for a year
-"%SystemRoot%\System32\robocopy.exe" "@SOURCE@" "%APP_DIR%" /E /XF save.dat log.txt GT_CrashReport.txt *.lock /A-:R /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS
+"%SystemRoot%\System32\robocopy.exe" "@SOURCE@" "%APP_DIR%" /E /XF @EXCLUDED@ /A-:R /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS
 set "RC=%ERRORLEVEL%"
 rem 0 to 7 mean success, 8 and up that something could not be copied
 if %RC% GEQ 8 goto copy_failed
@@ -225,23 +234,27 @@ if %RC% LSS 0 goto copy_failed
 >"%LAUNCHER%" echo @echo off
 >>"%LAUNCHER%" echo start "" /D "%%LOCALAPPDATA%%\@FOLDER@" "%%LOCALAPPDATA%%\@FOLDER@\@EXE@"
 
+rem Only now: Macrocorder waits a limited time for the window, which a slow copy must not use up
+@FOLLOWER@ --auto-target-exe "@EXE@"
 start "" /D "%APP_DIR%" "%APP_DIR%\@EXE@"
 exit /b 0
 
 :copy_failed
 >"%ERROR_NOTE%" echo Macrocorder could not copy "@FOLDER@" into this sandbox, so @EXE@ was not started.
 >>"%ERROR_NOTE%" echo robocopy exit code: %RC%
->>"%ERROR_NOTE%" echo Close the app on your PC in case it keeps its files locked. Then close this sandbox and launch it again.
+>>"%ERROR_NOTE%" echo Close this sandbox and launch it again from Macrocorder on your PC.
+@FOLLOWER@
 exit /b 1
 """
 
 
 def build_sandbox_boot_script(preload_exe: Path) -> str:
-    """Batch file that starts the follower, then copies and starts the (validated) app."""
+    """Batch file that copies the (validated) app, then starts the follower and the app."""
     values = {
         "@FOLDER@": preload_exe.parent.name,
         "@EXE@": preload_exe.name,
         "@SOURCE@": SANDBOX_TARGET_APP_DIR,
+        "@EXCLUDED@": " ".join(PRELOAD_EXCLUDED),
         "@FOLLOWER@": _follower_command("Macrocorder.exe"),
     }
     # In one pass, so that a name containing a placeholder stays as it is
@@ -263,11 +276,120 @@ def stage_boot_script(preload_exe: Path | None, output_dir: Path) -> None:
         tmp.unlink(missing_ok=True)
 
 
+class StagingError(Exception):
+    """The app could not be copied for the sandbox; the text is meant for the user."""
+
+
+class StagingCancelled(Exception):
+    """Macrocorder is closing."""
+
+
+def _scan_tree(root: Path, keep_links: bool) -> dict[str, tuple[int, int] | str]:
+    """{relative path: (size, mtime) of a file, "dir" or "link"}; links are never followed."""
+    found: dict[str, tuple[int, int] | str] = {}
+    folders = [""]
+    while folders:
+        parent = folders.pop()
+        with os.scandir(root / parent) as entries:
+            for entry in entries:
+                rel = os.path.join(parent, entry.name)
+                if entry.is_symlink() or entry.is_junction():
+                    if keep_links:
+                        found[rel] = "link"
+                elif entry.is_dir():
+                    found[rel] = "dir"
+                    folders.append(rel)
+                else:
+                    try:
+                        info = os.stat(entry.path)  # entry.stat() can be outdated for a file in use
+                    except FileNotFoundError:
+                        continue  # deleted just now
+                    found[rel] = (info.st_size, info.st_mtime_ns)
+    return found
+
+
+def _is_excluded(rel: str) -> bool:
+    name = os.path.basename(rel)
+    return any(fnmatch(name, pattern) for pattern in PRELOAD_EXCLUDED)  # ignores case on Windows
+
+
+def stage_preload_app(
+    exe: Path,
+    output_dir: Path,
+    on_progress: Callable[[int, int], None] | None = None,
+    cancel: threading.Event | None = None,
+) -> Path:
+    """Mirror the folder of the (validated) `exe` without PRELOAD_EXCLUDED; returns the copied exe.
+
+    Only new and changed files are copied, and whatever else is in the mirror is deleted there.
+    The original folder is only read. `on_progress` gets (copied bytes, bytes to copy).
+    Raises StagingError or StagingCancelled.
+    """
+    source, app = exe.parent, exe.parent.name
+    target = output_dir / SANDBOX_TARGET_STAGE_DIR_NAME / app
+    tmp = target.with_name(f"{app}.{os.getpid()}.tmp")
+
+    def check_cancel() -> None:
+        if cancel is not None and cancel.is_set():
+            raise StagingCancelled
+
+    try:
+        found = _scan_tree(source, keep_links=False)
+    except OSError as exc:
+        raise StagingError(f"Could not read the folder of {app}: {exc}") from exc
+    wanted = {rel: kind for rel, kind in found.items() if kind == "dir" or not _is_excluded(rel)}
+    try:
+        check_cancel()
+        if target.is_junction() or target.is_symlink():
+            target.unlink()  # its destination is not ours to change
+        target.mkdir(parents=True, exist_ok=True)
+        staged = _scan_tree(target, keep_links=True)
+        # Children first. Deleting before copying also frees the space
+        for rel in sorted(staged, reverse=True):
+            if rel not in wanted or (staged[rel] != wanted[rel] and "dir" in (staged[rel], wanted[rel])):
+                if staged[rel] == "dir":
+                    (target / rel).rmdir()
+                else:
+                    (target / rel).unlink()
+                del staged[rel]
+        changed = [rel for rel, kind in wanted.items() if kind != "dir" and staged.get(rel) != kind]
+        total, done = sum(wanted[rel][0] for rel in changed), 0
+        for rel, kind in wanted.items():
+            if kind == "dir":
+                (target / rel).mkdir(parents=True, exist_ok=True)
+        for rel in changed:
+            check_cancel()
+            if on_progress is not None:
+                on_progress(done, total)
+            try:
+                shutil.copy2(source / rel, tmp)  # keeps the modification time, which marks it as current
+            except FileNotFoundError:
+                continue  # deleted just now; a leftover in the mirror goes next time
+            except PermissionError as exc:
+                raise StagingError(f"Could not read {rel} of {app}. Close {app} on this PC, then launch again.") from exc
+            os.chmod(tmp, 0o666)  # a read-only copy could not be replaced later
+            os.replace(tmp, target / rel)
+            done += wanted[rel][0]
+        check_cancel()
+    except PermissionError as exc:
+        raise StagingError(SANDBOX_IN_USE_TEXT) from exc
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            raise StagingError(f"Not enough free disk space to copy {app} for the sandbox.") from exc
+        raise StagingError(f"Could not copy {app} for the sandbox: {exc}") from exc
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return target / exe.name
+
+
 def build_wsb_xml(exe: Path | str, sync_dir: Path | str, preload_exe: Path | None = None) -> str:
     """Windows Sandbox configuration that starts Macrocorder as a follower of this host.
 
     The folder of `exe` and the sync folder are visible in there, both read-only. With a
-    (validated) `preload_exe` so is the folder of that app, and the boot script next to `exe`
+    `preload_exe` (the copy from stage_preload_app) so is the folder of that app, and the boot script next to `exe`
     takes over the start.
     """
     exe = Path(exe)
@@ -372,11 +494,14 @@ def launch_windows_sandbox_wsb(
     exe: Path | str | None = None,
     output_dir: Path | str | None = None,
     preload_exe: Path | str | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
+    cancel: threading.Event | None = None,
 ) -> SandboxResult:
     """Write the .wsb file and open it, or write the enabler script where Sandbox is missing.
 
     `preload_exe` is an app to copy into the sandbox and start there. Without a usable
     Macrocorder.exe, or with an unusable app, there is no .wsb at all (see `app_problem`).
+    Copying a large app takes a while: see stage_preload_app() for `on_progress` and `cancel`.
     """
     exe = Path(exe).resolve() if exe is not None else resolve_sandbox_exe()
     sync_dir = Path(sync_dir).resolve()
@@ -384,6 +509,7 @@ def launch_windows_sandbox_wsb(
     output.mkdir(parents=True, exist_ok=True)
 
     wsb_path: Path | None = output / WSB_FILE_NAME
+    wsb_path.unlink(missing_ok=True)  # an older file may not fit what is prepared below
     preload, problem = validate_preload_exe(preload_exe)
     problem = problem or sandbox_exe_problem(exe)
     stage_dir = output / SANDBOX_STAGE_DIR_NAME
@@ -392,6 +518,13 @@ def launch_windows_sandbox_wsb(
             staged = stage_sandbox_exe(exe, output)
         except OSError as exc:
             problem = _staging_problem(exc, stage_dir / "Macrocorder.exe")
+    if problem is None and preload is not None:
+        try:
+            preload = stage_preload_app(preload, output, on_progress, cancel)
+        except StagingError as exc:
+            problem = str(exc)
+        except StagingCancelled:
+            problem = "Cancelled."
     if problem is None:
         try:
             stage_boot_script(preload, output)
@@ -401,7 +534,6 @@ def launch_windows_sandbox_wsb(
         sync_dir.mkdir(parents=True, exist_ok=True)  # a missing folder keeps the sandbox from starting
         wsb_path.write_text(build_wsb_xml(staged, sync_dir, preload), encoding="utf-8")
     else:
-        wsb_path.unlink(missing_ok=True)  # an older file would start an unusable sandbox
         wsb_path = None
 
     if not is_windows_sandbox_available():
@@ -410,6 +542,8 @@ def launch_windows_sandbox_wsb(
         return SandboxResult(False, wsb_path, enabler_path, problem)
     if wsb_path is None:
         return SandboxResult(False, None, None, problem)
+    if cancel is not None and cancel.is_set():
+        return SandboxResult(False, wsb_path, None, "Cancelled.")
     subprocess.Popen([str(windows_sandbox_exe()), str(wsb_path)])
     return SandboxResult(True, wsb_path)
 
