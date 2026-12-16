@@ -11,6 +11,10 @@ An **iOS-styled, Discord-themed** Windows desktop macro recorder and auto-clicke
 - **Speed Control**: Quick iOS presets (`0.5×`, `1×`, `1.5×`, `2×`, `4×`) plus a fine-tuning slider from `0.2×` up to `10.0×`.
 - **Looping**: Choose **Once**, **Repeat (N times)**, or **∞ Infinite**, with configurable millisecond delay between loops.
 - **Ghost BG Followers**: In **Ghost BG** mode pick a main window, then **+ Follower** to mirror the macro onto more windows at the same relative positions (right-click **+ Follower** to remove them). While playing, an invisible **Ghost Shield** keeps your own mouse clicks off the target windows; it does not block the keyboard, so keys you type while a target is in the foreground still reach it (set `"ghost_shield": false` in `settings.json` to turn it off).
+- **Virtual Windows** (**Virtual Win** button in Ghost BG):
+  - *Isolated profile*: opens another copy of an app with its AppData/Temp folders redirected to a slot and adds it as a follower. Best effort: many apps keep data in the registry or other folders and still share it, and single-instance apps may refuse to open twice (Macrocorder tells you, but does not work around it).
+  - *Windows Sandbox*: writes a `.wsb` file that starts Macrocorder inside the sandbox as a follower. Needs `dist\Macrocorder.exe` (`build_exe.ps1`). Windows 11 Home does not officially include the sandbox; there an unofficial enabler script is written that you can choose to run as administrator.
+  - *Follow Host*: mirrors play / stop of another Macrocorder sharing the same `macros/` folder (`--follower-sync` turns it on at start, `--macros-dir` picks the folder). The host needs a Ghost BG target so clicks have window-relative positions. While playing, the macro is also in `macros/.sandbox_sync.json`.
 - **Auto-Clicker Mode**: One-click **Strip Moves** removes intermediate cursor-move events so clicks/keys fire rapidly at exact target coordinates.
 - **iOS × Discord Desktop UI**:
   - Frameless rounded iOS window with traffic-light window dots (Close, Minimize, Always-on-Top Pin).

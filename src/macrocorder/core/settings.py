@@ -76,6 +76,7 @@ class AppSettings:
     jitter_time_ms: int = 25
     jitter_pos_px: int = 3
     ghost_shield: bool = True  # block stray clicks on Ghost BG targets (settings.json only)
+    follow_host: bool = False  # mirror playback of another Macrocorder sharing the macros folder
 
     def reset_hotkeys(self) -> None:
         self.hotkey_record = DEFAULT_RECORD_HOTKEY
@@ -108,6 +109,7 @@ class AppSettings:
             jitter_time_ms=max(0, min(1000, int(raw.get("jitter_time_ms", defaults.jitter_time_ms)))),
             jitter_pos_px=max(0, min(50, int(raw.get("jitter_pos_px", defaults.jitter_pos_px)))),
             ghost_shield=_parse_bool(raw.get("ghost_shield"), defaults.ghost_shield),
+            follow_host=_parse_bool(raw.get("follow_host"), defaults.follow_host),
         )
 
 

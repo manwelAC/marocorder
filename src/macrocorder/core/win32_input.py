@@ -76,8 +76,11 @@ MK_MBUTTON = 0x0010
 MK_XBUTTON1 = 0x0020
 MK_XBUTTON2 = 0x0040
 
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
 GA_ROOT = 2
 GW_HWNDPREV = 3
+GW_OWNER = 4
 HWND_TOP = 0
 HWND_TOPMOST = -1
 HWND_NOTOPMOST = -2
@@ -277,6 +280,23 @@ if IS_WINDOWS:
     _user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
     _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 
+    _WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    _user32.EnumWindows.argtypes = (_WNDENUMPROC, wintypes.LPARAM)
+    _user32.EnumWindows.restype = wintypes.BOOL
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.QueryFullProcessImageNameW.argtypes = (
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    )
+    _kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+
     # Per-thread DPI context APIs (Windows 10 1607+); absent on older Windows.
     _DPI_CONTEXT_FUNCS_AVAILABLE = all(
         hasattr(_user32, name)
@@ -447,6 +467,46 @@ def get_window_process_id(hwnd: int | None) -> int | None:
         return int(pid.value) or None
     except Exception:
         return None
+
+
+def get_window_exe_path(hwnd: int | None) -> str | None:
+    """Full path of the .exe that owns `hwnd`, or None.
+
+    Asks only for the image name with the least privileged access right
+    (PROCESS_QUERY_LIMITED_INFORMATION) and closes the handle right away.
+    """
+    pid = get_window_process_id(hwnd)
+    if pid is None:
+        return None
+    handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        size = wintypes.DWORD(32768)
+        buf = ctypes.create_unicode_buffer(size.value)
+        if not _kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return None
+        return buf.value or None
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def find_process_windows(pid: int) -> list[int]:
+    """Visible, unowned, non-tool top-level windows of process `pid`, topmost first."""
+    if not IS_WINDOWS:
+        return []
+    found: list[int] = []
+
+    def visit(hwnd, _lparam) -> bool:
+        if get_window_process_id(hwnd) == pid and is_window_on_screen(hwnd):
+            handle = wintypes.HWND(hwnd)
+            style = int(_user32.GetWindowLongW(handle, GWL_EXSTYLE))
+            if not _user32.GetWindow(handle, GW_OWNER) and not style & WS_EX_TOOLWINDOW:
+                found.append(int(hwnd))
+        return True
+
+    _user32.EnumWindows(_WNDENUMPROC(visit), 0)
+    return found
 
 
 class _TargetDpiContext:

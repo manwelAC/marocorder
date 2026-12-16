@@ -63,6 +63,8 @@ class MacroStorage:
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         ):
+            if file_path.name.startswith("."):
+                continue  # internal files such as .sandbox_sync.json
             try:
                 rec = self.load(file_path)
                 results.append(

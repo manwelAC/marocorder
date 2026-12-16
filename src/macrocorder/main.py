@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
@@ -36,7 +37,19 @@ def _set_app_user_model_id() -> None:
         pass
 
 
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="Macrocorder", allow_abbrev=False)
+    parser.add_argument(
+        "--follower-sync",
+        action="store_true",
+        help="start with Follow Host on: mirror playback of the Macrocorder sharing the macros folder",
+    )
+    parser.add_argument("--macros-dir", type=Path, default=None, help="use this macros folder instead of the default")
+    return parser.parse_known_args(argv)[0]  # Qt handles its own options
+
+
 def run() -> int:
+    args = parse_args(sys.argv[1:])
     enable_per_monitor_dpi_awareness()
     _set_app_user_model_id()  # must happen before any window exists
 
@@ -46,7 +59,7 @@ def run() -> int:
     app_icon = icons.app_logo_icon()
     app.setWindowIcon(app_icon)
 
-    window = MacrocorderWindow(macros_dir=_resolve_macros_dir())
+    window = MacrocorderWindow(macros_dir=args.macros_dir or _resolve_macros_dir(), follower_sync=args.follower_sync)
     window.setWindowIcon(app_icon)
     window.show()
     return app.exec()

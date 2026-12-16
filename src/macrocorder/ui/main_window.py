@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QPoint, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen
+from PySide6.QtCore import QObject, QPoint, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -24,6 +25,7 @@ from PySide6.QtWidgets import (
 
 from macrocorder.core.hotkeys import GlobalHotkeyManager
 from macrocorder.core.models import (
+    EventType,
     LoopMode,
     MacroEvent,
     MacroRecording,
@@ -41,9 +43,21 @@ from macrocorder.core.player import (
 from macrocorder.core.recorder import MacroRecorder
 from macrocorder.core.settings import AppSettings, SettingsStore
 from macrocorder.core.storage import MacroStorage
+from macrocorder.core.virtual_windows import (
+    SYNC_FINISH_GRACE_MS,
+    SYNC_POLL_MS,
+    SandboxSyncBridge,
+    SyncCommand,
+    app_data_root,
+    is_windows_sandbox_available,
+    launch_windows_sandbox_wsb,
+    spawn_virtual_profile_window,
+    to_follower_recording,
+)
 from macrocorder.core.win32_input import (
     get_client_rect_screen,
     get_root_window_at_point,
+    get_window_exe_path,
     get_window_process_id,
     get_window_title,
     is_point_in_rect,
@@ -59,6 +73,7 @@ from macrocorder.ui.target_overlay import TargetOverlayController
 from macrocorder.ui.targets_panel import TargetsPanel
 from macrocorder.ui.themes import THEME_ORDER, THEMES, ThemePalette, build_menu_stylesheet, build_stylesheet
 from macrocorder.ui.timeline import LibraryPanel, TimelinePanel
+from macrocorder.ui.virtual_window_dialog import NewWindowWatcher, VirtualWindowDialog
 from macrocorder.ui.window_picker import WindowPickerOverlay
 from macrocorder.ui.widgets import (
     IOSCard,
@@ -78,6 +93,7 @@ PLAYBACK_MODES = [PlaybackMode.STANDARD, PlaybackMode.BACKGROUND, PlaybackMode.S
 PLAYBACK_MODE_LABELS = ["Standard", "Ghost BG", "Snap-Back"]
 PLAYBACK_MODE_BADGES = ["OS SendInput Cursor", "Background PostMessage", "Instant Snap-Back"]
 PLAYBACK_MODE_HEADERS = ["STANDARD CURSOR MODE", "TARGET WINDOW", "SNAP-BACK CURSOR MODE"]
+MODE_WELL_HEIGHT = 53  # header line + hint or button row; the same in every mode
 NO_TARGET_TEXT = "No window selected"
 PLAYBACK_MODE_HINTS = [
     "Real cursor replays the macro",
@@ -137,6 +153,7 @@ class MacrocorderWindow(QWidget):
         macros_dir: Path,
         enable_global_hotkeys: bool = True,
         settings_path: Path | None = None,
+        follower_sync: bool = False,
     ) -> None:
         super().__init__()
         self.setWindowTitle("Macrocorder")
@@ -180,6 +197,25 @@ class MacrocorderWindow(QWidget):
         self._ghost_shield = GhostShieldController(self)
 
         self._storage = MacroStorage(macros_dir)
+
+        # Virtual windows: app copies started from the dialog, and host -> follower sync
+        self._virtual_dialog: VirtualWindowDialog | None = None
+        self._virtual_processes: list[subprocess.Popen] = []
+        self._window_watcher = NewWindowWatcher(self)
+        self._window_watcher.found.connect(self._on_virtual_window_found)
+        self._window_watcher.failed.connect(self._on_virtual_window_failed)
+        self._follower_sync = follower_sync  # --follower-sync: on for this session, not saved
+        self._follow_host = False
+        self._following_run = False  # the current playback was started by the host
+        self._playing_config: PlaybackConfig | None = None
+        self._sync_bridge = SandboxSyncBridge(self._storage.directory)
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setInterval(SYNC_POLL_MS)
+        self._sync_timer.timeout.connect(self._on_sync_tick)
+        self._sync_finish_timer = QTimer(self)
+        self._sync_finish_timer.setSingleShot(True)
+        self._sync_finish_timer.setInterval(SYNC_FINISH_GRACE_MS)
+        self._sync_finish_timer.timeout.connect(lambda: self._publish_host_stop(completed=True))
         self._signals = EngineSignals(self)
 
         # Floating iOS Dynamic Island HUD
@@ -229,8 +265,8 @@ class MacrocorderWindow(QWidget):
         self._signals.play_finished.connect(self._ui_on_play_finished)
         self._signals.play_target_lost.connect(self._ui_on_play_target_lost)
         self._signals.play_inactive_targets.connect(self._ui_on_play_inactive_targets)
-        self._signals.hotkey_toggle_record.connect(self.toggle_record)
-        self._signals.hotkey_toggle_play.connect(self.toggle_play)
+        self._signals.hotkey_toggle_record.connect(self._on_hotkey_record)
+        self._signals.hotkey_toggle_play.connect(self._on_hotkey_play)
         self._signals.hotkey_emergency_stop.connect(self._on_emergency_stop)
 
         # Elapsed timer for smooth live recording clock
@@ -576,13 +612,13 @@ class MacrocorderWindow(QWidget):
         layout.addWidget(self.mode_segment)
 
         # Inset well: mode hint (Standard / Snap-Back) or Ghost BG target window picker.
-        # The hint and target labels share one height, so switching modes never resizes the card.
+        # The well has a fixed height, so switching modes never resizes the card.
         self.mode_well = QFrame()
         self.mode_well.setObjectName("SettingsGroup")
-        self.mode_well.setMinimumHeight(50)
-        well_lay = QHBoxLayout(self.mode_well)
-        well_lay.setContentsMargins(12, 10, 12, 10)
-        well_lay.setSpacing(8)
+        self.mode_well.setFixedHeight(MODE_WELL_HEIGHT)
+        well_lay = QVBoxLayout(self.mode_well)
+        well_lay.setContentsMargins(12, 4, 12, 4)
+        well_lay.setSpacing(4)
         well_col = QVBoxLayout()
         well_col.setContentsMargins(0, 0, 0, 0)
         well_col.setSpacing(2)
@@ -590,17 +626,20 @@ class MacrocorderWindow(QWidget):
         self.target_hdr_lbl.setObjectName("SectionHeader")
         self.target_window_lbl = QLabel(NO_TARGET_TEXT)
         self.mode_hint_lbl = QLabel(PLAYBACK_MODE_HINTS[0])
-        well_col.addWidget(self.target_hdr_lbl)
         for lbl in (self.target_window_lbl, self.mode_hint_lbl):
             lbl.setObjectName("SubtitleText")
             lbl.setFixedHeight(17)
             lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-            well_col.addWidget(lbl)
+        target_row = QHBoxLayout()
+        target_row.setSpacing(10)
+        target_row.addWidget(self.target_hdr_lbl)
+        target_row.addWidget(self.target_window_lbl, 1)
+        well_col.addLayout(target_row)
+        well_col.addWidget(self.mode_hint_lbl)
         self.target_window_lbl.setVisible(False)
-        self.pick_window_btn = IOSPillButton("Pick Window", variant="neutral", height=30, radius=9)
+        self.pick_window_btn = IOSPillButton("Pick Window", variant="neutral", height=24, radius=8)
         self.pick_window_btn.clicked.connect(self._start_window_pick)
-        self.pick_window_btn.setVisible(False)
-        self.add_follower_btn = IOSPillButton("+ Follower", variant="neutral", height=30, radius=9)
+        self.add_follower_btn = IOSPillButton("+ Follower", variant="neutral", height=24, radius=8)
         self.add_follower_btn.setToolTip(
             "Add another window that mirrors the macro\nRight-click to remove followers"
         )
@@ -609,10 +648,19 @@ class MacrocorderWindow(QWidget):
         self.add_follower_btn.customContextMenuRequested.connect(
             lambda pos: self._build_follower_menu().popup(self.add_follower_btn.mapToGlobal(pos))
         )
-        self.add_follower_btn.setVisible(False)
-        well_lay.addLayout(well_col, 1)
-        for btn in (self.pick_window_btn, self.add_follower_btn):
-            well_lay.addWidget(btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.virtual_win_btn = IOSPillButton("Virtual Win", variant="neutral", height=24, radius=8)
+        self.virtual_win_btn.setToolTip("Open another copy of the app, Windows Sandbox, or follow another Macrocorder")
+        self.virtual_win_btn.clicked.connect(self._open_virtual_windows)
+        self._target_btns = (self.pick_window_btn, self.add_follower_btn, self.virtual_win_btn)
+        well_lay.addStretch(1)
+        well_lay.addLayout(well_col)
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        for btn in self._target_btns:
+            btn.setVisible(False)
+            btn_row.addWidget(btn, 1)
+        well_lay.addLayout(btn_row)
+        well_lay.addStretch(1)
         layout.addWidget(self.mode_well)
 
         self.opt_divider = QFrame()
@@ -724,7 +772,7 @@ class MacrocorderWindow(QWidget):
                 f"QSpinBox {{ background-color: {theme.card_bg}; border-radius: 8px; padding: 2px 6px; }}"
                 f"QSpinBox:disabled {{ color: {theme.text_muted}; }}"
             )
-        for btn in (self.pick_window_btn, self.add_follower_btn):
+        for btn in self._target_btns:
             btn.apply_theme(theme)
             # The buttons sit on a well, so lift them off the identical neutral background
             btn.setStyleSheet(
@@ -735,6 +783,8 @@ class MacrocorderWindow(QWidget):
         self.opt_divider.setStyleSheet(f"background-color: {theme.border_subtle};")
         if self._window_picker is not None:
             self._window_picker.apply_theme(theme)
+        if self._virtual_dialog is not None:
+            self._virtual_dialog.apply_theme(theme)
 
         self.record_btn.apply_theme(theme)
         self.play_btn.apply_theme(theme)
@@ -819,6 +869,7 @@ class MacrocorderWindow(QWidget):
         self._sync_jitter_ui()
 
         self.settings_panel.sync_from_settings(s)
+        self._set_follow_host(s.follow_host or self._follower_sync)
 
     def _persist_settings(self) -> None:
         if self._hydrating:
@@ -925,8 +976,8 @@ class MacrocorderWindow(QWidget):
         )
         hidden.setVisible(False)
         shown.setVisible(True)
-        self.pick_window_btn.setVisible(is_ghost)
-        self.add_follower_btn.setVisible(is_ghost)
+        for btn in self._target_btns:
+            btn.setVisible(is_ghost)
         self.mode_badge_lbl.setText(PLAYBACK_MODE_BADGES[idx])
         self.target_hdr_lbl.setText(PLAYBACK_MODE_HEADERS[idx])
         self.mode_well.setToolTip(PLAYBACK_MODE_TOOLTIPS[idx])
@@ -1043,6 +1094,8 @@ class MacrocorderWindow(QWidget):
         self._target_title = title
         self._update_target_window_label()
         self._target_overlay.align_to_window(hwnd)
+        if self._virtual_dialog is not None:
+            self._virtual_dialog.set_auto_exe_path(get_window_exe_path(hwnd))
         # Pins placed before this pick were relative to the old window (or to none)
         rec = self._current_recording
         if rec.targets and self._target_overlay.targets and len(rec.events) == len(self._event_to_target_idx):
@@ -1057,6 +1110,174 @@ class MacrocorderWindow(QWidget):
         self._follower_titles[hwnd] = title
         self._update_target_window_label()
         self._show_toast(f"Added follower: {_truncate(title or 'untitled window', 36)}")
+
+    # ------------------------------------------------------------------
+    # Virtual Windows: app copies, Windows Sandbox, Follow Host
+    # ------------------------------------------------------------------
+    def _open_virtual_windows(self) -> None:
+        if self._targets_locked():
+            return
+        if self._virtual_dialog is None:
+            dialog = VirtualWindowDialog(self._theme, self)
+            dialog.launch_requested.connect(self._launch_virtual_app)
+            dialog.sandbox_requested.connect(self._launch_sandbox)
+            dialog.open_folder_requested.connect(
+                lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(app_data_root())))
+            )
+            dialog.follow_host_toggled.connect(self._on_follow_host_toggled)
+            dialog.set_follow_host(self._follow_host)
+            dialog.set_sandbox_available(is_windows_sandbox_available())
+            self._virtual_dialog = dialog
+        dialog = self._virtual_dialog
+        if is_window_valid(self._target_hwnd):
+            dialog.set_auto_exe_path(get_window_exe_path(self._target_hwnd))
+        if not dialog.isVisible():
+            dialog.show()
+            dialog.move(self.frameGeometry().center() - dialog.rect().center())
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _launch_virtual_app(self, exe_path: str, slot: int) -> None:
+        dialog = self._virtual_dialog
+        if dialog is None or self._window_watcher.is_active or self._targets_locked():
+            return
+        if not exe_path:
+            dialog.set_launch_status("Pick the app's .exe first.")
+            return
+        if not is_window_valid(self._target_hwnd):
+            dialog.set_launch_status("Pick the main window first (Pick Window); the new one will follow it.")
+            return
+        try:
+            proc = spawn_virtual_profile_window(exe_path, slot)
+        except (OSError, ValueError) as exc:
+            if getattr(exc, "winerror", None) == 740:  # ERROR_ELEVATION_REQUIRED
+                message = "This app needs administrator rights and can't be started from here."
+            else:
+                message = f"Could not start the app: {exc}"
+            dialog.set_launch_status(message)
+            return
+        self._virtual_processes = [p for p in self._virtual_processes if p.poll() is None] + [proc]
+        self._window_watcher.start(proc)
+        dialog.set_launch_status(f"Started {Path(exe_path).name} in slot {slot}. Waiting for its window…", busy=True)
+
+    def _on_virtual_window_found(self, hwnd: int) -> None:
+        title = _truncate(get_window_title(hwnd) or "untitled window", 40)
+        if self._player.is_playing:
+            self._on_virtual_window_failed(f"“{title}” opened during playback. Stop, then add it with + Follower.")
+        elif not is_window_valid(self._target_hwnd):
+            self._on_virtual_window_failed(f"“{title}” opened, but the main window is gone. Pick your windows again.")
+        else:
+            self._add_follower(hwnd, title)
+            if self._virtual_dialog is not None:
+                self._virtual_dialog.set_launch_status(f"“{title}” opened and now follows the main window.")
+
+    def _on_virtual_window_failed(self, reason: str) -> None:
+        if self._virtual_dialog is not None:
+            self._virtual_dialog.set_launch_status(reason)
+        self._show_toast("Virtual window was not added as follower")
+
+    def _launch_sandbox(self) -> None:
+        dialog = self._virtual_dialog
+        if dialog is None or self._targets_locked():
+            return
+        try:
+            result = launch_windows_sandbox_wsb(self._storage.directory)
+        except OSError as exc:
+            dialog.show_sandbox_text(f"Could not prepare Windows Sandbox: {exc}")
+            return
+        dialog.show_sandbox_result(result)
+
+    def _on_follow_host_toggled(self, on: bool) -> None:
+        """The user's own choice, so it is saved (unlike --follower-sync)."""
+        self._settings.follow_host = on
+        self._persist_settings()
+        self._set_follow_host(on)
+
+    def _set_follow_host(self, on: bool) -> None:
+        if on != self._follow_host:
+            self._follow_host = on
+            if on:
+                self._sync_bridge.prime()
+                # Host macros always go to the window picked here, so show the picker buttons
+                self.mode_segment.setCurrentIndex(PLAYBACK_MODES.index(PlaybackMode.BACKGROUND), animate=False)
+                self._show_toast("Following host: pick the target window here")
+            else:
+                if self._following_run:
+                    self._player.stop()
+                self._show_toast("Stopped following the host")
+        if self._virtual_dialog is not None:
+            self._virtual_dialog.set_follow_host(on)
+        self._update_sync_timer()
+
+    def _update_sync_timer(self) -> None:
+        if not self._follow_host and not self._sync_bridge.has_pending_write:
+            self._sync_timer.stop()
+        elif not self._sync_timer.isActive():
+            self._sync_timer.start()
+
+    def _on_sync_tick(self) -> None:
+        self._sync_bridge.flush_pending()
+        command = self._sync_bridge.poll() if self._follow_host else None
+        if command is not None:
+            if command.is_play:
+                self._play_from_host(command)
+            elif self._following_run and self._player.is_playing:
+                self._player.stop()
+                self._ghost_shield.stop()
+                self._show_toast("Host stopped playback")
+        self._update_sync_timer()
+
+    def _play_from_host(self, command: SyncCommand) -> None:
+        """Replay the host's macro on the window(s) picked in this instance."""
+        if self._recorder.is_recording:
+            self._show_toast("Host started playing: ignored while recording")
+            return
+        if self._player.is_playing:
+            if not self._following_run:
+                self._show_toast("Host started playing: ignored during own playback")
+                return
+            self._player.stop()
+        if not self._ghost_target_ready():
+            return
+        recording, skipped = to_follower_recording(command.recording)
+        if skipped and all(ev.event_type == EventType.MOUSE_MOVE for ev in recording.events):
+            self._show_toast("Host macro has no clicks inside its target window")
+            return
+        cfg = replace(
+            command.config,
+            playback_mode=PlaybackMode.BACKGROUND,
+            target_hwnd=self._target_hwnd,
+            follower_hwnds=tuple(self._follower_hwnds),
+        )
+        if self._start_playback(recording, cfg, from_host=True):
+            note = f" · {skipped} outside its target skipped" if skipped else ""
+            self._show_toast(f"Playing with host{note}")
+
+    def _publish_host_start(self, recording: MacroRecording, cfg: PlaybackConfig) -> None:
+        self._sync_finish_timer.stop()
+        if self._follow_host:
+            return  # a follower never acts as host
+        try:
+            self._sync_bridge.publish_start(recording, cfg)
+        except OSError:
+            self._show_toast("Could not inform followers (macros folder not writable)")
+
+    def _publish_host_stop(self, completed: bool = False) -> None:
+        self._sync_finish_timer.stop()
+        self._sync_bridge.publish_stop(completed)
+        self._update_sync_timer()
+
+    def _on_hotkey_record(self) -> None:
+        if self._hotkey_allowed(self._recorder.is_recording):
+            self.toggle_record()
+
+    def _on_hotkey_play(self) -> None:
+        if self._hotkey_allowed(self._player.is_playing and not self._following_run):
+            self.toggle_play()
+
+    def _hotkey_allowed(self, stops_own_action: bool) -> bool:
+        """Hotkeys are global: on the same PC they are meant for the host, not for a follower."""
+        return not self._follow_host or stops_own_action
 
     # --- Window-relative coordinates ---------------------------------------
     def _target_relative(self, x: int, y: int) -> tuple[float | None, float | None]:
@@ -1111,6 +1332,7 @@ class MacrocorderWindow(QWidget):
     def toggle_record(self) -> None:
         if self._player.is_playing:
             self._player.stop()
+            self._publish_host_stop()
 
         if self._recorder.is_recording:
             rec = self._recorder.stop(name=self.timeline_panel.name_input.text().strip() or "Quick Macro")
@@ -1147,38 +1369,18 @@ class MacrocorderWindow(QWidget):
         if self._player.is_playing:
             self._player.stop()
             self._ghost_shield.stop()
+            self._publish_host_stop()
             return
 
         if not self._current_recording.events:
             self._show_toast("Record or load a macro first")
             return
 
-        if self._window_picker is not None:
-            self._window_picker.cancel()  # no-op unless it is open
-
-        if self._playback_mode == PlaybackMode.BACKGROUND:
-            if not is_window_valid(self._target_hwnd):
-                had_target = self._target_hwnd is not None
-                self._target_hwnd = None
-                self._follower_hwnds = []
-                self._update_target_window_label()
-                self._show_toast(
-                    "Ghost BG target window was closed — pick it again"
-                    if had_target
-                    else "Ghost BG needs a target window — click Pick Window"
-                )
-                return
-            if is_window_minimized(self._target_hwnd):
-                self._show_toast("Ghost BG target is minimized — restore it, then play")
-                return
-            self._update_target_window_label()  # drops followers closed in the meantime
-
-        # Make target pins click-through BEFORE starting playback so target #1 never intercepts click #1
-        has_targets = bool(self._target_overlay.targets)
-        if has_targets:
-            self._target_overlay.set_playback_mode(True)
-
         is_ghost = self._playback_mode == PlaybackMode.BACKGROUND
+        if is_ghost and not self._ghost_target_ready():
+            return
+
+        has_targets = bool(self._target_overlay.targets)
         cfg = PlaybackConfig(
             speed=self._speed,
             loop_mode=self._loop_mode,
@@ -1191,12 +1393,49 @@ class MacrocorderWindow(QWidget):
             jitter_time_ms=self.jitter_ms_spin.value() if self.sw_jitter.isChecked() else 0,
             jitter_pos_px=self.jitter_px_spin.value() if self.sw_jitter.isChecked() else 0,
         )
+        # Followers need target-relative positions, whatever mode this host plays in
+        relative = self._with_relative_coords(self._current_recording)
+        self._publish_host_start(relative, cfg)
+        if not self._start_playback(relative if is_ghost else self._current_recording, cfg):
+            self._publish_host_stop()
+
+    def _ghost_target_ready(self) -> bool:
+        """True when the picked Ghost BG window can be played on; otherwise tells the user why not."""
+        if not is_window_valid(self._target_hwnd):
+            had_target = self._target_hwnd is not None
+            self._target_hwnd = None
+            self._follower_hwnds = []
+            self._update_target_window_label()
+            self._show_toast(
+                "Ghost BG target window was closed — pick it again"
+                if had_target
+                else "Ghost BG needs a target window — click Pick Window"
+            )
+            return False
+        if is_window_minimized(self._target_hwnd):
+            self._show_toast("Ghost BG target is minimized — restore it, then play")
+            return False
+        self._update_target_window_label()  # drops followers closed in the meantime
+        return True
+
+    def _start_playback(self, recording: MacroRecording, cfg: PlaybackConfig, from_host: bool = False) -> bool:
+        if self._window_picker is not None:
+            self._window_picker.cancel()  # no-op unless it is open
+        # Make target pins click-through BEFORE starting playback so target #1 never intercepts click #1
+        has_targets = bool(self._target_overlay.targets)
+        if has_targets:
+            self._target_overlay.set_playback_mode(True)
+        self._playing_config = cfg
         self._playing_targets = cfg.all_target_hwnds()
         self._inactive_targets = ()
-        recording = self._with_relative_coords(self._current_recording) if is_ghost else self._current_recording
+        self._following_run = from_host
         self.progress_bar.setValue(0)
-        if not self._player.play(recording, cfg) and has_targets:
-            self._target_overlay.set_playback_mode(False)
+        started = self._player.play(recording, cfg)
+        if not started:
+            self._following_run = False
+            if has_targets:
+                self._target_overlay.set_playback_mode(False)
+        return started
 
     def _on_emergency_stop(self) -> None:
         if self._recorder.is_recording:
@@ -1205,6 +1444,7 @@ class MacrocorderWindow(QWidget):
             self._player.stop()
             self._show_toast("Playback stopped")
         self._ghost_shield.stop()
+        self._publish_host_stop()  # also after a natural finish: followers may still be playing
 
     # ------------------------------------------------------------------
     # Background -> Main Thread Handlers
@@ -1215,6 +1455,9 @@ class MacrocorderWindow(QWidget):
         if self.isVisible() and self.frameGeometry().contains(pt):
             return True
         if self._hud.isVisible() and self._hud.frameGeometry().contains(pt):
+            return True
+        dialog = self._virtual_dialog
+        if dialog is not None and dialog.isVisible() and dialog.frameGeometry().contains(pt):
             return True
         if self._target_overlay.is_point_on_overlay(x, y):
             return True
@@ -1253,7 +1496,7 @@ class MacrocorderWindow(QWidget):
         if active:
             self._clock_timer.start()
             if self.sw_dynamic_island.isChecked():
-                self.hide()
+                self._hide_for_hud()
                 self._hud.show_recording("00:00.0", 0)
         else:
             self._clock_timer.stop()
@@ -1263,13 +1506,18 @@ class MacrocorderWindow(QWidget):
                 self.raise_()
         self._update_transport_ui()
 
+    def _hide_for_hud(self) -> None:
+        if self._virtual_dialog is not None:
+            self._virtual_dialog.hide()
+        self.hide()
+
     def _ui_on_play_state(self, active: bool) -> None:
         self._target_overlay.set_playback_mode(active)
         if active:
             if self._playing_targets and self._settings.ghost_shield:
                 self._ghost_shield.start(self._playing_targets)
             if self.sw_dynamic_island.isChecked():
-                self.hide()
+                self._hide_for_hud()
                 loop_txt = self._format_loop_label(1)
                 self._hud.show_playing(loop_txt, self._playing_detail())
         else:
@@ -1285,7 +1533,8 @@ class MacrocorderWindow(QWidget):
         """Speed, plus how many Ghost BG windows are being driven when there are followers."""
         total = len(self._playing_targets)
         windows = f" · {total - len(self._inactive_targets)}/{total} win" if total > 1 else ""
-        return f"{self._speed:.1f}×{windows}"
+        speed = self._playing_config.speed if self._playing_config is not None else self._speed
+        return f"{speed:.1f}×{windows}"
 
     def _ui_on_play_progress(self, prog: PlaybackProgress) -> None:
         self.progress_bar.setValue(int(prog.progress_ratio * 1000))
@@ -1299,6 +1548,8 @@ class MacrocorderWindow(QWidget):
         )
         if self._hud.isVisible():
             self._hud.show_playing(loop_txt, self._playing_detail())
+        if self._following_run:
+            return  # the timeline and pins here show this instance's own macro, not the host's
         self.timeline_panel.highlight_event_index(prog.event_index)
         if 0 <= prog.event_index < len(self._event_to_target_idx):
             self._target_overlay.highlight_active_target(self._event_to_target_idx[prog.event_index])
@@ -1347,6 +1598,13 @@ class MacrocorderWindow(QWidget):
             )
         else:
             self.progress_bar.setValue(0)
+        if not self._player.is_playing:  # otherwise this signal is about the previous playback
+            self._following_run = False
+            if self._sync_bridge.is_host_playing:
+                if completed_normally:
+                    self._sync_finish_timer.start()
+                else:
+                    self._publish_host_stop()
         self._update_transport_ui()
 
     def _update_recording_clock(self) -> None:
@@ -1395,10 +1653,12 @@ class MacrocorderWindow(QWidget):
         self._persist_settings()
 
     def _format_loop_label(self, loop_index: int) -> str:
-        if self._loop_mode == LoopMode.ONCE:
+        cfg = self._playing_config
+        loop_mode = cfg.loop_mode if cfg is not None else self._loop_mode
+        if loop_mode == LoopMode.ONCE:
             return "1/1"
-        if self._loop_mode == LoopMode.COUNT:
-            return f"{loop_index}/{self.loop_count_spin.value()}"
+        if loop_mode == LoopMode.COUNT:
+            return f"{loop_index}/{cfg.loop_count if cfg is not None else self.loop_count_spin.value()}"
         return f"#{loop_index} ∞"
 
     def _on_right_tab_changed(self, idx: int) -> None:
@@ -1529,8 +1789,10 @@ class MacrocorderWindow(QWidget):
         has_events = len(self._current_recording.events) > 0
         rec_hk = self._settings.hotkey_record
         play_hk = self._settings.hotkey_play
-        for btn in (self.pick_window_btn, self.add_follower_btn):
+        for btn in self._target_btns:
             btn.setEnabled(not play)
+        if self._virtual_dialog is not None:
+            self._virtual_dialog.set_locked(play)
 
         if rec:
             self.record_btn.setText(f" Stop · {rec_hk}")
@@ -1625,6 +1887,13 @@ class MacrocorderWindow(QWidget):
             self._recorder.stop()
         if self._player.is_playing:
             self._player.stop()
+            self._publish_host_stop()
+        elif self._sync_finish_timer.isActive():
+            self._publish_host_stop(completed=True)
+        self._sync_timer.stop()
+        self._window_watcher.stop()
+        if self._virtual_dialog is not None:
+            self._virtual_dialog.close()
         if self._hotkeys is not None:
             self._hotkeys.stop()
         self._ghost_shield.stop()
