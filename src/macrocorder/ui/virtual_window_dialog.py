@@ -23,9 +23,10 @@ from macrocorder.ui.widgets import (
 )
 
 PROFILE_HINT = (
-    "Starts the app with its AppData and Temp folders redirected to the chosen slot. This is best effort: many "
-    "apps ignore that (registry, other folders) and still share your normal settings and login, and "
-    "single-instance apps may refuse to open twice."
+    "Starts the app with its AppData and Temp folders redirected to the chosen slot. Best effort: many apps "
+    "also use the registry or other folders and still share your settings and login. An app that looks for a "
+    "running copy through files in those folders won't see the other one. Other checks are not touched: if the "
+    "app allows only one copy, that is reported here."
 )
 SANDBOX_READY_TEXT = "WindowsSandbox.exe is ready. Opens a separate Windows with Macrocorder as follower."
 SANDBOX_MISSING_TEXT = (
@@ -282,10 +283,10 @@ class VirtualWindowDialog(QWidget):
                 f"{result.enabler_path.name}, choose Run as administrator, type YES, then restart the PC."
             )
         else:
-            text = f"Sandbox not started. The .wsb file was written to {result.wsb_path.parent}"
+            text = "Windows Sandbox was not started."
         if result.app_problem:
             text += f"\n{result.app_problem}"
-        self.folder_btn.setVisible(not result.launched)
+        self.folder_btn.setVisible(result.enabler_path is not None)
         self.show_sandbox_text(text)
 
     def show_sandbox_text(self, text: str) -> None:

@@ -44,7 +44,9 @@ from macrocorder.core.recorder import MacroRecorder
 from macrocorder.core.settings import AppSettings, SettingsStore
 from macrocorder.core.storage import MacroStorage
 from macrocorder.core.virtual_windows import (
+    SYNC_DIR_NAME,
     SYNC_FINISH_GRACE_MS,
+    SYNC_HEARTBEAT_MS,
     SYNC_POLL_MS,
     SandboxSyncBridge,
     SyncCommand,
@@ -154,6 +156,7 @@ class MacrocorderWindow(QWidget):
         enable_global_hotkeys: bool = True,
         settings_path: Path | None = None,
         follower_sync: bool = False,
+        sync_dir: Path | None = None,
     ) -> None:
         super().__init__()
         self.setWindowTitle("Macrocorder")
@@ -208,10 +211,13 @@ class MacrocorderWindow(QWidget):
         self._follow_host = False
         self._following_run = False  # the current playback was started by the host
         self._playing_config: PlaybackConfig | None = None
-        self._sync_bridge = SandboxSyncBridge(self._storage.directory)
+        self._sync_bridge = SandboxSyncBridge(sync_dir or self._storage.directory / SYNC_DIR_NAME)
         self._sync_timer = QTimer(self)
         self._sync_timer.setInterval(SYNC_POLL_MS)
         self._sync_timer.timeout.connect(self._on_sync_tick)
+        self._sync_heartbeat_timer = QTimer(self)  # runs while this host plays
+        self._sync_heartbeat_timer.setInterval(SYNC_HEARTBEAT_MS)
+        self._sync_heartbeat_timer.timeout.connect(self._sync_bridge.heartbeat)
         self._sync_finish_timer = QTimer(self)
         self._sync_finish_timer.setSingleShot(True)
         self._sync_finish_timer.setInterval(SYNC_FINISH_GRACE_MS)
@@ -1181,7 +1187,7 @@ class MacrocorderWindow(QWidget):
         if dialog is None or self._targets_locked():
             return
         try:
-            result = launch_windows_sandbox_wsb(self._storage.directory)
+            result = launch_windows_sandbox_wsb(self._sync_bridge.path.parent)
         except OSError as exc:
             dialog.show_sandbox_text(f"Could not prepare Windows Sandbox: {exc}")
             return
@@ -1224,7 +1230,7 @@ class MacrocorderWindow(QWidget):
             elif self._following_run and self._player.is_playing:
                 self._player.stop()
                 self._ghost_shield.stop()
-                self._show_toast("Host stopped playback")
+                self._show_toast("Host stopped responding" if command.host_lost else "Host stopped playback")
         self._update_sync_timer()
 
     def _play_from_host(self, command: SyncCommand) -> None:
@@ -1259,11 +1265,13 @@ class MacrocorderWindow(QWidget):
             return  # a follower never acts as host
         try:
             self._sync_bridge.publish_start(recording, cfg)
+            self._sync_heartbeat_timer.start()
         except OSError:
-            self._show_toast("Could not inform followers (macros folder not writable)")
+            self._show_toast("Could not inform followers (sync folder not writable)")
 
     def _publish_host_stop(self, completed: bool = False) -> None:
         self._sync_finish_timer.stop()
+        self._sync_heartbeat_timer.stop()
         self._sync_bridge.publish_stop(completed)
         self._update_sync_timer()
 

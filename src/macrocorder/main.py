@@ -42,9 +42,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--follower-sync",
         action="store_true",
-        help="start with Follow Host on: mirror playback of the Macrocorder sharing the macros folder",
+        help="start with Follow Host on: mirror playback of the Macrocorder sharing the sync folder",
     )
     parser.add_argument("--macros-dir", type=Path, default=None, help="use this macros folder instead of the default")
+    parser.add_argument(
+        "--sync-dir", type=Path, default=None, help="host/follower sync folder (default: .sync in the macros folder)"
+    )
     return parser.parse_known_args(argv)[0]  # Qt handles its own options
 
 
@@ -59,7 +62,11 @@ def run() -> int:
     app_icon = icons.app_logo_icon()
     app.setWindowIcon(app_icon)
 
-    window = MacrocorderWindow(macros_dir=args.macros_dir or _resolve_macros_dir(), follower_sync=args.follower_sync)
+    window = MacrocorderWindow(
+        macros_dir=args.macros_dir or _resolve_macros_dir(),
+        follower_sync=args.follower_sync,
+        sync_dir=args.sync_dir,
+    )
     window.setWindowIcon(app_icon)
     window.show()
     return app.exec()

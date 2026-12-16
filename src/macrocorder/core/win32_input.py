@@ -498,11 +498,14 @@ def find_process_windows(pid: int) -> list[int]:
     found: list[int] = []
 
     def visit(hwnd, _lparam) -> bool:
-        if get_window_process_id(hwnd) == pid and is_window_on_screen(hwnd):
-            handle = wintypes.HWND(hwnd)
-            style = int(_user32.GetWindowLongW(handle, GWL_EXSTYLE))
-            if not _user32.GetWindow(handle, GW_OWNER) and not style & WS_EX_TOOLWINDOW:
-                found.append(int(hwnd))
+        try:
+            if get_window_process_id(hwnd) == pid and is_window_on_screen(hwnd):
+                handle = wintypes.HWND(hwnd)
+                style = int(_user32.GetWindowLongW(handle, GWL_EXSTYLE))
+                if not _user32.GetWindow(handle, GW_OWNER) and not style & WS_EX_TOOLWINDOW:
+                    found.append(int(hwnd))
+        except Exception:
+            pass  # e.g. a window that just closed; an exception must not end the enumeration
         return True
 
     _user32.EnumWindows(_WNDENUMPROC(visit), 0)

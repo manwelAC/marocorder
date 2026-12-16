@@ -8,10 +8,12 @@ What to expect from redirected profiles (spawn_virtual_profile_window):
 * It only changes environment variables, so many apps still share data with the real profile.
   On Windows 11, SHGetKnownFolderPath was seen to follow them for Local and Roaming AppData,
   but to return the real Profile, LocalLow (Unity games) and Saved Games, and to fail for
-  Documents (no such folder in the slot). Registry settings, hard-coded paths, services and
-  system-wide locks always stay shared. This is a convenience, not a security boundary.
-* Single-instance apps may refuse to start a second copy or hand over to the running one.
-  That is reported to the user, never worked around.
+  Documents (no such folder in the slot). Registry settings, hard-coded paths and services
+  stay shared. This is a convenience, not a security boundary.
+* A side effect of separate folders: an app that detects a running copy through files in those
+  folders (lock files, for example) will not see the copy running with the normal profile.
+* Checks based on mutexes or windows are not touched. Such apps may refuse to start a second
+  copy or hand over to the running one; that is only reported to the user.
 """
 
 from __future__ import annotations
@@ -32,8 +34,11 @@ from macrocorder.core.models import EventType, MacroEvent, MacroRecording, Playb
 
 SLOT_COUNT = 3
 
+SYNC_DIR_NAME = ".sync"  # inside the host's macros folder; holds nothing but the sync file
 SYNC_FILE_NAME = ".sandbox_sync.json"
 SYNC_POLL_MS = 150
+SYNC_HEARTBEAT_MS = 1500  # how often a playing host renews host_ts
+SYNC_HOST_TIMEOUT_SEC = 5.0  # followers stop when host_ts was not renewed for this long
 # Natural finishes are announced this much later, so that even a macro shorter than one poll
 # interval is seen (and started) by followers
 SYNC_FINISH_GRACE_MS = 500
@@ -41,7 +46,9 @@ SYNC_FINISH_GRACE_MS = 500
 WSB_FILE_NAME = "macrocorder_virtual_windows.wsb"
 ENABLER_FILE_NAME = "enable_windows_sandbox_win11_home.bat"
 SANDBOX_APP_DIR = r"C:\Macrocorder\App"
-SANDBOX_MACROS_DIR = r"C:\Macrocorder\Macros"
+SANDBOX_SYNC_DIR = r"C:\Macrocorder\Sync"
+# The follower's own, unmapped macros folder: it creates and saves there, so it must be writable
+SANDBOX_MACROS_DIR = r"%LOCALAPPDATA%\Macrocorder\Macros"
 
 
 # ---------------------------------------------------------------------------
@@ -78,8 +85,12 @@ def spawn_virtual_profile_window(exe_path: Path | str, slot_index: int = 1) -> s
     and OSError when Windows refuses to start it (e.g. the app requires administrator rights).
 
     Best effort only: many apps keep (some of) their data where these variables have no effect
-    (registry, several SHGetKnownFolderPath folders) and still share the real profile, and single-instance apps may exit or hand over to the copy
-    that is already running. Callers detect that (quick exit / no new window) and tell the user.
+    (registry, several SHGetKnownFolderPath folders) and still share the real profile.
+
+    Because the folders are separate, an app that looks for a running copy through files in
+    them will not see the other one. Mutex- and window-based checks are not touched: such an
+    app may exit or hand over to the running copy, which callers notice (quick exit / no new
+    window) and report to the user.
     """
     exe = Path(exe_path)
     if exe.suffix.lower() != ".exe":
@@ -110,7 +121,7 @@ class SandboxResult:
     """Outcome of launch_windows_sandbox_wsb()."""
 
     launched: bool
-    wsb_path: Path
+    wsb_path: Path | None  # None: not written because of app_problem
     enabler_path: Path | None = None  # written when Windows Sandbox is not installed
     app_problem: str | None = None  # why Macrocorder itself can't start inside the sandbox
 
@@ -123,45 +134,43 @@ def is_windows_sandbox_available() -> bool:
     return windows_sandbox_exe().is_file()
 
 
-def resolve_sandbox_app() -> tuple[Path, str]:
-    """(folder to map, Macrocorder.exe relative to it).
+def resolve_sandbox_exe() -> Path:
+    """The Macrocorder.exe to run in the sandbox.
 
     The sandbox has no Python, so a source checkout relies on its built dist\\Macrocorder.exe.
     """
     if getattr(sys, "frozen", False):
-        exe = Path(sys.executable).resolve()
-        return (exe.parent, exe.name)
-    return (Path(__file__).resolve().parents[3], r"dist\Macrocorder.exe")
+        return Path(sys.executable).resolve()
+    return Path(__file__).resolve().parents[3] / "dist" / "Macrocorder.exe"
 
 
-def sandbox_app_problem(app_dir: Path, exe_relative: str) -> str | None:
-    """Why `exe_relative` can't serve as the sandbox follower, or None when it can."""
-    exe = app_dir / exe_relative
+def sandbox_exe_problem(exe: Path) -> str | None:
+    """Why `exe` can't serve as the sandbox follower, or None when it can."""
     if not exe.is_file():
         return "Run build_exe.ps1 first: the sandbox has no Python and needs dist\\Macrocorder.exe."
-    sources = list((app_dir / "src").rglob("*.py"))
-    if sources and max(p.stat().st_mtime for p in sources) > exe.stat().st_mtime:
+    if not getattr(sys, "frozen", False) and Path(__file__).stat().st_mtime > exe.stat().st_mtime:
+        # An exe from before this feature (or an older version of it) would not follow the host
         return "dist\\Macrocorder.exe is older than the source code. Run build_exe.ps1 again first."
     return None
 
 
-def build_wsb_xml(app_dir: Path | str, macros_dir: Path | str, exe_relative: str) -> str:
-    """Windows Sandbox configuration that starts Macrocorder as a follower of this host."""
+def build_wsb_xml(exe: Path | str, sync_dir: Path | str) -> str:
+    """Windows Sandbox configuration that starts Macrocorder as a follower of this host.
+
+    Only the folder of the exe and the sync folder are visible in there, both read-only.
+    """
+    exe = Path(exe)
     root = ET.Element("Configuration")
     folders = ET.SubElement(root, "MappedFolders")
-    for host, guest, read_only in (
-        (app_dir, SANDBOX_APP_DIR, "true"),
-        (macros_dir, SANDBOX_MACROS_DIR, "false"),
-    ):
+    for host, guest in ((exe.parent, SANDBOX_APP_DIR), (sync_dir, SANDBOX_SYNC_DIR)):
         folder = ET.SubElement(folders, "MappedFolder")
         ET.SubElement(folder, "HostFolder").text = str(host)
         ET.SubElement(folder, "SandboxFolder").text = guest
-        ET.SubElement(folder, "ReadOnly").text = read_only
+        ET.SubElement(folder, "ReadOnly").text = "true"
     logon = ET.SubElement(root, "LogonCommand")
-    # The app folder is read-only in there, so the macros folder has to be passed explicitly
     ET.SubElement(logon, "Command").text = (
-        f'cmd.exe /c start "" "{SANDBOX_APP_DIR}\\{exe_relative}" '
-        f'--follower-sync --macros-dir "{SANDBOX_MACROS_DIR}"'
+        f'cmd.exe /c start "" "{SANDBOX_APP_DIR}\\{exe.name}" --follower-sync '
+        f'--sync-dir "{SANDBOX_SYNC_DIR}" --macros-dir "{SANDBOX_MACROS_DIR}"'
     )
     ET.indent(root)
     return ET.tostring(root, encoding="unicode") + "\n"
@@ -239,32 +248,32 @@ exit /b 1
 
 
 def launch_windows_sandbox_wsb(
-    macros_dir: Path | str,
-    app_dir: Path | str | None = None,
-    exe_relative: str | None = None,
-    output_dir: Path | str | None = None,
+    sync_dir: Path | str, exe: Path | str | None = None, output_dir: Path | str | None = None
 ) -> SandboxResult:
     """Write the .wsb file and open it, or write the enabler script where Sandbox is missing.
 
-    Nothing is launched while Macrocorder itself couldn't start in there (`app_problem`).
+    Without a usable Macrocorder.exe there is no .wsb at all (see `app_problem`).
     """
-    if app_dir is None or exe_relative is None:
-        app_dir, exe_relative = resolve_sandbox_app()
-    app_dir, macros_dir = Path(app_dir).resolve(), Path(macros_dir).resolve()
+    exe = Path(exe).resolve() if exe is not None else resolve_sandbox_exe()
+    sync_dir = Path(sync_dir).resolve()
     output = Path(output_dir) if output_dir is not None else app_data_root()
     output.mkdir(parents=True, exist_ok=True)
-    macros_dir.mkdir(parents=True, exist_ok=True)  # a missing folder keeps the sandbox from starting
 
-    wsb_path = output / WSB_FILE_NAME
-    wsb_path.write_text(build_wsb_xml(app_dir, macros_dir, exe_relative), encoding="utf-8")
-    problem = sandbox_app_problem(app_dir, exe_relative)
+    wsb_path: Path | None = output / WSB_FILE_NAME
+    problem = sandbox_exe_problem(exe)
+    if problem is None:
+        sync_dir.mkdir(parents=True, exist_ok=True)  # a missing folder keeps the sandbox from starting
+        wsb_path.write_text(build_wsb_xml(exe, sync_dir), encoding="utf-8")
+    else:
+        wsb_path.unlink(missing_ok=True)  # an older file would start an unusable sandbox
+        wsb_path = None
 
     if not is_windows_sandbox_available():
         enabler_path = output / ENABLER_FILE_NAME
         enabler_path.write_text(ENABLER_SCRIPT, encoding="ascii", newline="\r\n")
         return SandboxResult(False, wsb_path, enabler_path, problem)
-    if problem is not None:
-        return SandboxResult(False, wsb_path, None, problem)
+    if wsb_path is None:
+        return SandboxResult(False, None, None, problem)
     subprocess.Popen([str(windows_sandbox_exe()), str(wsb_path)])
     return SandboxResult(True, wsb_path)
 
@@ -274,11 +283,15 @@ def launch_windows_sandbox_wsb(
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True, slots=True)
 class SyncCommand:
-    """What a follower has to do. Without a recording it means: stop now."""
+    """What a follower has to do. Without a recording it means: stop now.
+
+    `host_lost` marks a stop because the host went silent, not because it asked for it.
+    """
 
     run_id: str
     recording: MacroRecording | None = None
     config: PlaybackConfig | None = None
+    host_lost: bool = False
 
     @property
     def is_play(self) -> bool:
@@ -286,12 +299,15 @@ class SyncCommand:
 
 
 class SandboxSyncBridge:
-    """Shares the host's play / stop with follower instances through one file in macros/.
+    """Shares the host's play / stop with follower instances through one file in the sync folder.
 
-    Host side: publish_start() / publish_stop(). Follower side: prime() once, then poll().
+    Host side: publish_start() / heartbeat() / publish_stop(). Follower side: prime() once, then
+    poll(); it only ever reads, so the folder may be read-only there.
 
-    File content: {run_id, playing: true, recording, config} while playing, {run_id, playing:
-    false} afterwards. A natural finish adds `completed: true`: followers then play their own
+    File content: {run_id, playing: true, host_ts, recording, config} while playing, {run_id,
+    playing: false} afterwards. The host renews host_ts all the time; when it stops changing, the
+    host crashed or was killed and followers stop by themselves. They measure that with their own
+    clock, since a sandbox clock can differ from the host's. A natural finish adds `completed: true`: followers then play their own
     copy to its end (they start a little later and have their own jitter) instead of losing
     the last clicks. Stop and emergency stop don't have it and end followers at once.
     """
@@ -299,17 +315,21 @@ class SandboxSyncBridge:
     WRITE_ATTEMPTS = 10
     WRITE_RETRY_SEC = 0.01
 
-    def __init__(self, macros_dir: Path | str) -> None:
-        self.path = Path(macros_dir) / SYNC_FILE_NAME
+    def __init__(self, sync_dir: Path | str) -> None:
+        self.path = Path(sync_dir) / SYNC_FILE_NAME
         # Host
         self._own_run_ids: set[str] = set()
         self._host_run_id: str | None = None
         self._host_state = "idle"  # idle / playing / completed / stopped
-        self._pending: dict[str, Any] | None = None  # stop that could not be written yet
+        self._pending: str | None = None  # stop that could not be written yet
+        self._body = ""  # encoded recording and config of the running playback, for heartbeats
         # Follower
         self._primed = False
-        self._signature: tuple[int, int, int] | None = None
+        self._last_raw: bytes | None = None
         self._last_run_id: str | None = None
+        self._watched_run_id: str | None = None  # run started here whose host must stay alive
+        self._watched_ts: float | None = None
+        self._watched_since = 0.0  # own monotonic time at which _watched_ts was first seen
 
     # --- Host ---------------------------------------------------------------
     @property
@@ -324,12 +344,25 @@ class SandboxSyncBridge:
         """Announce a playback. Raises OSError when the file can't be written."""
         run_id = uuid.uuid4().hex
         self._own_run_ids.add(run_id)
-        self._write(
-            {"run_id": run_id, "playing": True, "recording": recording.to_dict(), "config": config.to_dict()}
-        )
+        body = f'"recording": {json.dumps(recording.to_dict())}, "config": {json.dumps(config.to_dict())}'
+        self._write(self._playing_text(run_id, body))
+        self._body = body
         self._pending = None
         self._host_run_id, self._host_state = run_id, "playing"
         return run_id
+
+    @staticmethod
+    def _playing_text(run_id: str, body: str) -> str:
+        return f'{{"run_id": "{run_id}", "playing": true, "host_ts": {time.time()!r}, {body}}}'
+
+    def heartbeat(self) -> None:
+        """Tell followers that this host is still alive; call every SYNC_HEARTBEAT_MS."""
+        if self._host_state != "playing":
+            return
+        try:
+            self._write(self._playing_text(self._host_run_id, self._body))
+        except OSError:
+            pass  # followers tolerate a few missed ones
 
     def publish_stop(self, completed: bool = False) -> None:
         """Announce the end of the last started playback; repeated calls write nothing.
@@ -344,7 +377,8 @@ class SandboxSyncBridge:
         if completed:
             payload["completed"] = True
         self._host_state = "completed" if completed else "stopped"
-        self._pending = payload
+        self._body = ""
+        self._pending = json.dumps(payload)
         self.flush_pending()
 
     def flush_pending(self) -> None:
@@ -357,10 +391,11 @@ class SandboxSyncBridge:
             return
         self._pending = None
 
-    def _write(self, payload: dict[str, Any]) -> None:
+    def _write(self, text: str) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_name(f".sandbox_sync.{os.getpid()}.tmp")
         try:
-            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            tmp.write_text(text, encoding="utf-8")
             for attempt in range(self.WRITE_ATTEMPTS):
                 try:
                     os.replace(tmp, self.path)
@@ -377,22 +412,31 @@ class SandboxSyncBridge:
     def prime(self) -> None:
         """Start following from now on: whatever the file says already is old."""
         self._primed = False
-        self._signature = None
+        self._last_raw = None
+        self._watched_run_id = None
         self.poll()
 
     def poll(self) -> SyncCommand | None:
         """The host's newest instruction, or None. Unusable files are ignored."""
+        command = self._read_command()
+        if command is None and self._watched_run_id is not None:
+            if time.monotonic() - self._watched_since > SYNC_HOST_TIMEOUT_SEC:
+                command = SyncCommand(self._watched_run_id, host_lost=True)
+                self._watched_run_id = None
+        return command
+
+    def _read_command(self) -> SyncCommand | None:
+        # Compares the content, not the file times: those are unreliable on sandbox mapped folders
         try:
-            st = self.path.stat()
-            signature = (st.st_mtime_ns, st.st_size, st.st_ino)
-            if signature == self._signature:
-                return None
             raw = self.path.read_bytes()
         except FileNotFoundError:
             self._primed = True
             return None
         except OSError:
             return None  # locked right now: try again at the next poll
+        if raw == self._last_raw:
+            return None
+        self._last_raw = raw
 
         was_primed, self._primed = self._primed, True
         try:
@@ -400,16 +444,24 @@ class SandboxSyncBridge:
             run_id, playing = data["run_id"], data["playing"]
             if not isinstance(run_id, str) or not run_id or not isinstance(playing, bool):
                 return None
-            fresh_start = was_primed and playing and run_id != self._last_run_id and run_id not in self._own_run_ids
+            host_ts = float(data["host_ts"]) if playing else None
+            is_own = run_id in self._own_run_ids
+            fresh_start = was_primed and playing and run_id != self._last_run_id and not is_own
             command = self._parse_start(run_id, data) if fresh_start else None
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
-            return None  # signature not remembered, so a partly visible file is read again
-
-        self._signature = signature
+            return None
         self._last_run_id = run_id
-        if playing or not was_primed or run_id in self._own_run_ids or data.get("completed") is True:
-            return command
-        return SyncCommand(run_id)
+
+        if command is not None:
+            self._watched_run_id, self._watched_ts = run_id, host_ts
+            self._watched_since = time.monotonic()
+        elif not playing:
+            self._watched_run_id = None
+            if was_primed and not is_own and data.get("completed") is not True:
+                return SyncCommand(run_id)
+        elif run_id == self._watched_run_id and host_ts != self._watched_ts:
+            self._watched_ts, self._watched_since = host_ts, time.monotonic()
+        return command
 
     @staticmethod
     def _parse_start(run_id: str, data: dict[str, Any]) -> SyncCommand:

@@ -6,6 +6,7 @@ No process is started and no real window is touched: subprocess and user32 are f
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 import xml.etree.ElementTree as ET
@@ -85,8 +86,6 @@ def test_spawn_redirects_profile_into_slot(local: Path, popen, exe: Path, monkey
     assert {k: env[k] for k in expected} == {k: str(v) for k, v in expected.items()}
     assert env["SOME_OTHER"] == "kept"
     assert all(p.is_dir() for p in expected.values())
-    import os
-
     assert os.environ["LOCALAPPDATA"] == str(local)  # our own environment is untouched
 
 
@@ -133,19 +132,26 @@ def test_get_window_exe_path_uses_limited_access_and_closes_handle(monkeypatch) 
 # ---------------------------------------------------------------------------
 # Windows Sandbox
 # ---------------------------------------------------------------------------
-def _app_dir(tmp_path: Path) -> Path:
-    path = tmp_path / "R&D 'app' é"
-    (path / "dist").mkdir(parents=True)
-    (path / "dist" / "Macrocorder.exe").write_bytes(b"")
-    return path
+@pytest.fixture
+def checkout_exe(tmp_path: Path) -> Path:
+    """dist\\Macrocorder.exe of a source checkout that also holds private files."""
+    root = tmp_path / "R&D 'app' é"
+    (root / "dist").mkdir(parents=True)
+    (root / ".git").mkdir()
+    (root / ".env").write_text("SECRET=1")
+    exe = root / "dist" / "Macrocorder.exe"
+    exe.write_bytes(b"")
+    return exe
 
 
-def test_wsb_is_valid_xml_with_escaped_paths(local: Path, popen, tmp_path: Path, monkeypatch) -> None:
-    app_dir, macros = _app_dir(tmp_path), tmp_path / "macros & more"
+def test_wsb_maps_only_exe_and_sync_folder_read_only(
+    local: Path, popen, checkout_exe: Path, tmp_path: Path, monkeypatch
+) -> None:
+    sync = tmp_path / "macros & more" / ".sync"
     sandbox_exe = tmp_path / "WindowsSandbox.exe"
     sandbox_exe.write_bytes(b"")
     monkeypatch.setattr(vw, "windows_sandbox_exe", lambda: sandbox_exe)
-    result = vw.launch_windows_sandbox_wsb(macros, app_dir, r"dist\Macrocorder.exe")
+    result = vw.launch_windows_sandbox_wsb(sync, checkout_exe)
 
     assert result == vw.SandboxResult(True, local / "Macrocorder" / "macrocorder_virtual_windows.wsb")
     assert [p.args for p in popen] == [[str(sandbox_exe), str(result.wsb_path)]]
@@ -154,19 +160,25 @@ def test_wsb_is_valid_xml_with_escaped_paths(local: Path, popen, tmp_path: Path,
     root = ET.fromstring(raw)
     assert root.tag == "Configuration"
     folders = [{c.tag: c.text for c in f} for f in root.findall("MappedFolders/MappedFolder")]
-    assert folders == [
-        {"HostFolder": str(app_dir), "SandboxFolder": vw.SANDBOX_APP_DIR, "ReadOnly": "true"},
-        {"HostFolder": str(macros), "SandboxFolder": vw.SANDBOX_MACROS_DIR, "ReadOnly": "false"},
+    assert folders == [  # neither the repository nor the macros library
+        {"HostFolder": str(checkout_exe.parent), "SandboxFolder": vw.SANDBOX_APP_DIR, "ReadOnly": "true"},
+        {"HostFolder": str(sync), "SandboxFolder": vw.SANDBOX_SYNC_DIR, "ReadOnly": "true"},
     ]
-    assert macros.is_dir()
+    assert sync.is_dir()
     command = root.findtext("LogonCommand/Command")
-    assert rf'"{vw.SANDBOX_APP_DIR}\dist\Macrocorder.exe" --follower-sync' in command
-    assert f'--macros-dir "{vw.SANDBOX_MACROS_DIR}"' in command
+    assert rf'"{vw.SANDBOX_APP_DIR}\Macrocorder.exe" --follower-sync' in command
+    assert f'--sync-dir "{vw.SANDBOX_SYNC_DIR}"' in command
+    # The follower creates and saves in its macros folder, so that one must not be a mapped folder
+    macros = command.split('--macros-dir "')[1].rstrip('"')
+    assert macros == vw.SANDBOX_MACROS_DIR
+    assert not macros.startswith((vw.SANDBOX_APP_DIR, vw.SANDBOX_SYNC_DIR))
 
 
-def test_missing_sandbox_writes_enabler_but_never_runs_it(local: Path, popen, tmp_path: Path, monkeypatch) -> None:
+def test_missing_sandbox_writes_enabler_but_never_runs_it(
+    local: Path, popen, checkout_exe: Path, tmp_path: Path, monkeypatch
+) -> None:
     monkeypatch.setattr(vw, "windows_sandbox_exe", lambda: tmp_path / "nope.exe")
-    result = vw.launch_windows_sandbox_wsb(tmp_path / "macros", _app_dir(tmp_path), r"dist\Macrocorder.exe")
+    result = vw.launch_windows_sandbox_wsb(tmp_path / "sync", checkout_exe)
     assert popen == [] and not result.launched
     assert result.wsb_path.is_file() and result.app_problem is None
     assert result.enabler_path.name == "enable_windows_sandbox_win11_home.bat"
@@ -185,21 +197,45 @@ def test_missing_sandbox_writes_enabler_but_never_runs_it(local: Path, popen, tm
         assert f"\r\n:{label}\r\n" in text
 
 
-def test_sandbox_is_not_opened_without_a_usable_exe(local: Path, popen, tmp_path: Path, monkeypatch) -> None:
-    import os
-
+def test_sandbox_needs_a_current_exe(local: Path, popen, checkout_exe: Path, tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(vw, "is_windows_sandbox_available", lambda: False)
+    wsb = vw.launch_windows_sandbox_wsb(tmp_path / "sync", checkout_exe).wsb_path
+    assert wsb.is_file()
     monkeypatch.setattr(vw, "is_windows_sandbox_available", lambda: True)
-    app_dir = _app_dir(tmp_path)
-    exe = app_dir / "dist" / "Macrocorder.exe"
-    (app_dir / "src").mkdir()
-    (app_dir / "src" / "x.py").write_text("")
-    os.utime(exe, (1, 1))
-    launch = lambda: vw.launch_windows_sandbox_wsb(tmp_path / "m", app_dir, r"dist\Macrocorder.exe")  # noqa: E731
-    assert "older" in launch().app_problem
-    exe.unlink()
-    result = launch()
-    assert "build_exe.ps1" in result.app_problem and not result.launched and result.enabler_path is None
+    os.utime(checkout_exe, (1, 1))
+    result = vw.launch_windows_sandbox_wsb(tmp_path / "sync", checkout_exe)
+    assert "older" in result.app_problem and not result.launched
+    assert result.wsb_path is None and not wsb.exists()  # no unusable file left to double-click
+    checkout_exe.unlink()
+    result = vw.launch_windows_sandbox_wsb(tmp_path / "sync", checkout_exe)
+    assert "build_exe.ps1 first" in result.app_problem and result == vw.SandboxResult(False, None, None, result.app_problem)
     assert popen == []
+    # A source checkout never offers anything but its dist folder
+    assert vw.resolve_sandbox_exe() == Path(vw.__file__).resolve().parents[3] / "dist" / "Macrocorder.exe"
+
+
+def test_find_process_windows_survives_errors(monkeypatch) -> None:
+    class User32:
+        def EnumWindows(self, callback, _lparam):
+            self.results = [callback(h, 0) for h in (A, B, C)]
+
+        def GetWindowLongW(self, _h, _index):
+            return 0
+
+        def GetWindow(self, _h, _cmd):
+            return None
+
+    def pid_of(hwnd):
+        if hwnd == A:
+            raise OSError("window just closed")
+        return 5
+
+    fake = User32()
+    monkeypatch.setattr(w, "_user32", fake)
+    monkeypatch.setattr(w, "get_window_process_id", pid_of)
+    monkeypatch.setattr(w, "is_window_on_screen", lambda _h: True)
+    assert w.find_process_windows(5) == [B, C]
+    assert fake.results == [1, 1, 1]
 
 
 # ---------------------------------------------------------------------------
@@ -220,7 +256,8 @@ def test_sync_round_trip(bridges, tmp_path: Path) -> None:
     cfg = PlaybackConfig(speed=2.0, loop_mode=LoopMode.COUNT, loop_count=4, target_hwnd=A, follower_hwnds=(B,))
     run_id = host.publish_start(REC, cfg)
     raw = json.loads((tmp_path / ".sandbox_sync.json").read_text(encoding="utf-8"))
-    assert set(raw) == {"run_id", "playing", "recording", "config"}
+    assert set(raw) == {"run_id", "playing", "host_ts", "recording", "config"}
+    assert abs(raw["host_ts"] - time.time()) < 5
     assert raw["run_id"] == run_id and raw["playing"] is True
 
     command = follower.poll()
@@ -236,7 +273,6 @@ def test_sync_round_trip(bridges, tmp_path: Path) -> None:
     assert command == vw.SyncCommand(run_id) and not command.is_play
     assert follower.poll() is None
     assert [p.name for p in tmp_path.iterdir()] == [".sandbox_sync.json"]  # no temp files
-    assert MacroStorage(tmp_path).list_macros() == []  # nor a ghost entry in the library
 
 
 def test_natural_finish_lets_followers_complete_but_can_still_be_stopped(bridges) -> None:
@@ -293,6 +329,8 @@ def test_malformed_files_are_ignored(bridges) -> None:
         "[" * 100_000,
         json.dumps({**base, "run_id": 5}),
         json.dumps({**base, "playing": "yes"}),
+        json.dumps({**base, "host_ts": "soon"}),
+        json.dumps({k: v for k, v in base.items() if k != "host_ts"}),
         json.dumps({**base, "recording": None}),
         json.dumps({**base, "recording": {"events": []}}),
         json.dumps({**base, "recording": bad_recording}),
@@ -305,6 +343,101 @@ def test_malformed_files_are_ignored(bridges) -> None:
     assert follower.poll() is None
     host.path.write_text(good, encoding="utf-8")  # complete at last: still a new run
     assert follower.poll().run_id == run_id
+
+
+def test_second_start_with_same_size_and_time_is_noticed(bridges) -> None:
+    host, follower = bridges
+    ids = []
+    for run_id in ("a" * 32, "b" * 32):
+        data = {"run_id": run_id, "playing": True, "host_ts": 1.5, "recording": REC.to_dict(), "config": {}}
+        with host.path.open("w", encoding="utf-8") as fh:  # in place: same file, same size
+            json.dump(data, fh)
+        os.utime(host.path, ns=(10**18, 10**18))  # ... and same time
+        st = host.path.stat()
+        ids.append((follower.poll().run_id, st.st_size, st.st_mtime_ns, st.st_ino))
+        assert follower.poll() is None
+    assert [i[0] for i in ids] == ["a" * 32, "b" * 32] and ids[0][1:] == ids[1][1:]
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """Follower clock under test control; the host's wall clock is far off, as it may be in a sandbox."""
+
+    class Clock:
+        now = 1000.0
+
+        @classmethod
+        def monotonic(cls) -> float:
+            return cls.now
+
+        @classmethod
+        def time(cls) -> float:
+            return cls.now - 900.0
+
+        @staticmethod
+        def sleep(_seconds: float) -> None:
+            pass
+
+    monkeypatch.setattr(vw, "time", Clock)
+    return Clock
+
+
+def test_follower_stops_when_the_heartbeat_ends(bridges, clock) -> None:
+    host, follower = bridges
+    run_id = host.publish_start(REC, PlaybackConfig())
+    assert follower.poll().is_play
+    for _ in range(10):  # 15 s of a healthy host
+        clock.now += vw.SYNC_HEARTBEAT_MS / 1000
+        host.heartbeat()
+        assert follower.poll() is None
+    data = json.loads(host.path.read_text(encoding="utf-8"))
+    assert data["playing"] is True and data["host_ts"] == clock.time()
+    assert MacroRecording.from_dict(data["recording"]).events == REC.events
+
+    clock.now += vw.SYNC_HOST_TIMEOUT_SEC - 0.1  # killed: no more heartbeats
+    assert follower.poll() is None
+    clock.now += 0.2
+    assert follower.poll() == vw.SyncCommand(run_id, host_lost=True)
+    assert follower.poll() is None
+    host.heartbeat()  # back again: the run was given up and is not started halfway
+    assert follower.poll() is None
+
+
+def test_lost_sync_file_also_ends_the_run(bridges, clock) -> None:
+    host, follower = bridges
+    host.publish_start(REC, PlaybackConfig())
+    follower.poll()
+    host.path.unlink()
+    assert follower.poll() is None
+    clock.now += vw.SYNC_HOST_TIMEOUT_SEC + 0.1
+    assert follower.poll().host_lost
+
+
+def test_stale_playing_file_never_starts_a_follower(bridges, tmp_path: Path, clock) -> None:
+    host, _ = bridges
+    host.publish_start(REC, PlaybackConfig())  # then the host crashed
+    late = vw.SandboxSyncBridge(tmp_path)
+    late.prime()
+    for _ in range(5):
+        clock.now += 3.0
+        assert late.poll() is None
+    host.heartbeat()  # alive after all, but this run began before following did
+    assert late.poll() is None
+
+
+def test_no_heartbeat_after_the_end(bridges, clock) -> None:
+    host, follower = bridges
+    host.heartbeat()
+    assert not host.path.exists()
+    host.publish_start(REC, PlaybackConfig())
+    follower.poll()
+    host.publish_stop(completed=True)
+    before = host.path.read_bytes()
+    host.heartbeat()
+    assert host.path.read_bytes() == before
+    follower.poll()
+    clock.now += 60.0  # a follower finishing its own copy needs no host anymore
+    assert follower.poll() is None
 
 
 def test_stop_is_retried_while_the_file_is_locked(bridges, monkeypatch) -> None:
@@ -476,10 +609,10 @@ def test_sandbox_section_explains_home_edition(make_window, popen, local: Path, 
 def test_follow_host_setting_and_flag(make_window, tmp_path: Path) -> None:
     assert AppSettings.from_dict({}).follow_host is False
     assert AppSettings.from_dict({"follow_host": "true"}).follow_host is True
-    args = main_mod.parse_args(["--follower-sync", "--macros-dir", r"C:\m", "-platform", "offscreen"])
-    assert args.follower_sync and args.macros_dir == Path(r"C:\m")
+    args = main_mod.parse_args(["--follower-sync", "--macros-dir", r"C:\m", "--sync-dir", r"C:\s", "-platform", "offscreen"])
+    assert args.follower_sync and (args.macros_dir, args.sync_dir) == (Path(r"C:\m"), Path(r"C:\s"))
     args = main_mod.parse_args([])
-    assert not args.follower_sync and args.macros_dir is None
+    assert not args.follower_sync and args.macros_dir is None and args.sync_dir is None
 
     store = SettingsStore(tmp_path / "flag.json")
     win = make_window("flag", follower_sync=True)
@@ -540,6 +673,41 @@ def test_host_emergency_stop_and_close_stop_followers(app, make_window) -> None:
         _wait(app, lambda: not follower._player.is_playing)
 
 
+def test_killed_host_ends_follower_playback(app, make_window, monkeypatch) -> None:  # noqa: F811
+    host, follower = _host_and_follower(make_window)
+    host._current_recording = MacroRecording(events=_click(0.0, 0.5, 0.5, hold=30.0))
+    host.toggle_play()
+    assert host._sync_heartbeat_timer.isActive() and host._sync_heartbeat_timer.interval() == 1500
+    _wait(app, lambda: follower._player.is_playing)
+    host._sync_heartbeat_timer.stop()  # what a killed process does
+    monkeypatch.setattr(vw, "SYNC_HOST_TIMEOUT_SEC", 0.2)
+    _wait(app, lambda: not follower._player.is_playing)
+    assert follower.toast_label.text() == "Host stopped responding"
+    host.toggle_play()
+    assert not host._sync_heartbeat_timer.isActive()
+
+
+def test_follower_keeps_its_data_out_of_the_sync_folder(app, make_window, tmp_path: Path) -> None:  # noqa: F811
+    sync, own = tmp_path / "shared", tmp_path / "own" / "macros"
+    follower = mw.MacrocorderWindow(
+        own, enable_global_hotkeys=False, settings_path=tmp_path / "f.json", follower_sync=True, sync_dir=sync
+    )
+    try:
+        assert own.is_dir() and not sync.exists()
+        _pick(follower, B, "Follower target")
+        host = vw.SandboxSyncBridge(sync)
+        host.publish_start(MacroRecording(events=_click(0.0, 0.5, 0.5, hold=5.0)), PlaybackConfig())
+        before = host.path.read_bytes()
+        follower._on_sync_tick()
+        assert follower._player.is_playing
+        follower._save_current_macro("x")
+        follower._on_emergency_stop()
+        assert [p.name for p in sync.iterdir()] == [vw.SYNC_FILE_NAME] and host.path.read_bytes() == before
+    finally:
+        follower.close()
+        follower.deleteLater()
+
+
 def test_macro_shorter_than_a_poll_still_reaches_followers(app, make_window, desk) -> None:  # noqa: F811
     host, follower = _host_and_follower(make_window)
     follower._sync_timer.setInterval(300)
@@ -562,7 +730,7 @@ def test_follower_playback_is_not_published(app, make_window) -> None:  # noqa: 
 
 def test_follower_needs_target_and_relative_positions(app, make_window, desk, tmp_path: Path) -> None:  # noqa: F811
     win = make_window(follower_sync=True)
-    host = vw.SandboxSyncBridge(tmp_path / "macros")
+    host = vw.SandboxSyncBridge(tmp_path / "macros" / ".sync")
     host.publish_start(REC, PlaybackConfig())
     win._on_sync_tick()
     assert not win._player.is_playing and "Pick Window" in win.toast_label.text()
@@ -571,3 +739,4 @@ def test_follower_needs_target_and_relative_positions(app, make_window, desk, tm
     win._on_sync_tick()
     assert not win._player.is_playing and "no clicks inside" in win.toast_label.text()
     assert desk.posts == []
+    assert host.path.parent.name == ".sync" and MacroStorage(tmp_path / "macros").list_macros() == []
