@@ -1278,10 +1278,50 @@ def test_follow_host_setting_and_flag(make_window, tmp_path: Path) -> None:
     assert not win._follow_host and not win._sync_timer.isActive()
     win.virtual_win_btn.click()
     win._virtual_dialog.sw_follow_host.setChecked(True)
-    assert win._follow_host and SettingsStore(tmp_path / "switch.json").load().follow_host is True
-    assert make_window("switch")._follow_host  # persisted
+    assert win._follow_host
+    win._persist_settings()
+    assert SettingsStore(tmp_path / "switch.json").load().follow_host is False
+    assert not make_window("switch")._follow_host  # for one session only
     win._reset_all_settings()
     assert not win._follow_host and not win._virtual_dialog.sw_follow_host.isChecked()
+
+
+def test_saved_follow_host_does_not_block_hotkeys(make_window, tmp_path: Path) -> None:
+    path = tmp_path / "old.json"
+    path.write_text(json.dumps({"follow_host": True, "playback_mode": "background", "hotkey_play": "`"}))
+    win = make_window("old")
+    assert SettingsStore(path).load().hotkey_play == "`" and not win._follow_host
+    _pick(win, A, "Main")
+    win._current_recording = MacroRecording(events=_click(0.0, 0.5, 0.5, hold=5.0))
+    win._on_hotkey_play()
+    assert win._player.is_playing
+    win._on_hotkey_play()
+    assert not win._player.is_playing
+    win._persist_settings()
+    assert json.loads(path.read_text())["follow_host"] is False
+
+
+def test_hotkeys_blocked_by_follow_host_say_so(make_window, monkeypatch) -> None:
+    win = make_window()
+    _pick(win, A, "Main")
+    win._current_recording = MacroRecording(events=_click(0.0, 0.5, 0.5, hold=5.0))
+    win._set_follow_host(True)
+    clock = [100.0]
+    monkeypatch.setattr(mw.time, "monotonic", lambda: clock[0])
+    shown: list[str] = []
+    monkeypatch.setattr(win, "_show_toast", shown.append)
+    for _ in range(5):  # a held key repeats
+        win._on_hotkey_play()
+        win._on_hotkey_record()
+    assert shown == ["Hotkeys are off while Follow Host is on — turn it off in Virtual Win"]
+    assert not win._player.is_playing and not win._recorder.is_recording
+    clock[0] += mw.HOTKEYS_OFF_TOAST_SEC
+    win._on_hotkey_play()
+    assert len(shown) == 2
+    win._set_follow_host(False)
+    win._on_hotkey_play()
+    assert win._player.is_playing and len(shown) == 3  # "Stopped following the host"
+    win._on_emergency_stop()
 
 
 def _host_and_follower(make_window):

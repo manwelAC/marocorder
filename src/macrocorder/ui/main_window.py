@@ -59,6 +59,7 @@ from macrocorder.core.virtual_windows import (
     to_follower_recording,
 )
 from macrocorder.core.win32_input import (
+    find_window_at_point_excluding,
     get_client_rect_screen,
     get_root_window_at_point,
     get_window_exe_path,
@@ -101,6 +102,8 @@ PLAYBACK_MODE_BADGES = ["OS SendInput Cursor", "Background PostMessage", "Instan
 PLAYBACK_MODE_HEADERS = ["STANDARD CURSOR MODE", "TARGET WINDOW", "SNAP-BACK CURSOR MODE"]
 MODE_WELL_HEIGHT = 53  # header line + hint or button row; the same in every mode
 NO_TARGET_TEXT = "No window selected"
+HOTKEYS_OFF_TEXT = "Hotkeys are off while Follow Host is on — turn it off in Virtual Win"
+HOTKEYS_OFF_TOAST_SEC = 3.5  # holding a key repeats it: at most one toast per toast duration
 PLAYBACK_MODE_HINTS = [
     "Real cursor replays the macro",
     "Posts clicks to the picked window · cursor stays free",
@@ -226,8 +229,9 @@ class MacrocorderWindow(QWidget):
         self._virtual_dialog: VirtualWindowDialog | None = None
         self._sandbox_thread: threading.Thread | None = None  # prepares a launch
         self._sandbox_cancel = threading.Event()
-        self._follower_sync = follower_sync  # --follower-sync: on for this session, not saved
-        self._follow_host = False
+        self._follower_sync = follower_sync  # --follower-sync: starts with Follow Host on
+        self._follow_host = False  # for this session only, never saved
+        self._hotkeys_off_toast_at = float("-inf")
         self._following_run = False  # the current playback was started by the host
         self._playing_config: PlaybackConfig | None = None
         self._sync_bridge = SandboxSyncBridge(sync_dir or self._storage.directory / SYNC_DIR_NAME)
@@ -908,7 +912,7 @@ class MacrocorderWindow(QWidget):
         self._sync_jitter_ui()
 
         self.settings_panel.sync_from_settings(s)
-        self._set_follow_host(s.follow_host or self._follower_sync)
+        self._set_follow_host(self._follower_sync)  # not s.follow_host: it would silently turn hotkeys off
 
     def _persist_settings(self) -> None:
         if self._hydrating:
@@ -1210,7 +1214,7 @@ class MacrocorderWindow(QWidget):
             dialog.open_folder_requested.connect(
                 lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(app_data_root())))
             )
-            dialog.follow_host_toggled.connect(self._on_follow_host_toggled)
+            dialog.follow_host_toggled.connect(self._set_follow_host)
             dialog.set_follow_host(self._follow_host)
             dialog.set_sandbox_available(is_windows_sandbox_available())
             self._virtual_dialog = dialog
@@ -1274,12 +1278,6 @@ class MacrocorderWindow(QWidget):
             self._virtual_dialog.show_sandbox_result(outcome, name)
         else:
             self._virtual_dialog.show_sandbox_error(outcome)
-
-    def _on_follow_host_toggled(self, on: bool) -> None:
-        """The user's own choice, so it is saved (unlike --follower-sync)."""
-        self._settings.follow_host = on
-        self._persist_settings()
-        self._set_follow_host(on)
 
     def _set_follow_host(self, on: bool) -> None:
         if on != self._follow_host:
@@ -1367,7 +1365,13 @@ class MacrocorderWindow(QWidget):
 
     def _hotkey_allowed(self, stops_own_action: bool) -> bool:
         """Hotkeys are global: on the same PC they are meant for the host, not for a follower."""
-        return not self._follow_host or stops_own_action
+        if not self._follow_host or stops_own_action:
+            return True
+        now = time.monotonic()
+        if now - self._hotkeys_off_toast_at >= HOTKEYS_OFF_TOAST_SEC:
+            self._hotkeys_off_toast_at = now
+            self._show_toast(HOTKEYS_OFF_TEXT)
+        return False
 
     # --- Window-relative coordinates ---------------------------------------
     def _target_relative(self, x: int, y: int) -> tuple[float | None, float | None]:
@@ -1490,8 +1494,11 @@ class MacrocorderWindow(QWidget):
             self._publish_host_stop()
 
     def _ghost_target_ready(self) -> bool:
-        """True when the picked Ghost BG window can be played on; otherwise tells the user why not."""
-        if not is_window_valid(self._target_hwnd):
+        """True when the Ghost BG window can be played on; otherwise tells the user why not.
+
+        Without a usable target, the window under Target Pin #1 becomes the target.
+        """
+        if not is_window_valid(self._target_hwnd) and not self._target_window_under_first_pin():
             had_target = self._target_hwnd is not None
             self._target_hwnd = None
             self._follower_hwnds = []
@@ -1506,6 +1513,17 @@ class MacrocorderWindow(QWidget):
             self._show_toast("Ghost BG target is minimized — restore it, then play")
             return False
         self._update_target_window_label()  # drops followers closed in the meantime
+        return True
+
+    def _target_window_under_first_pin(self) -> bool:
+        """Select the window that pin #1 points at, looking through Macrocorder's own windows."""
+        targets = self._target_overlay.targets
+        if not targets:
+            return False
+        hwnd = find_window_at_point_excluding(targets[0].x, targets[0].y, self._is_own_window)
+        if hwnd is None:
+            return False
+        self._set_target(hwnd, get_window_title(hwnd))
         return True
 
     def _start_playback(self, recording: MacroRecording, cfg: PlaybackConfig, from_host: bool = False) -> bool:

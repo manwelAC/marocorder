@@ -6,7 +6,7 @@ import ctypes
 import sys
 from ctypes import wintypes
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Callable, Protocol
 
 from macrocorder.core.models import EventType, MacroEvent, PlaybackMode
 
@@ -532,6 +532,30 @@ def list_app_windows() -> list[int]:
 
     _user32.EnumWindows(_WNDENUMPROC(visit), 0)
     return found
+
+
+def find_window_at_point_excluding(x: int, y: int, is_excluded: Callable[[int], bool]) -> int | None:
+    """Topmost app window whose rectangle contains physical screen point (x, y), or None.
+
+    Looks below the windows for which `is_excluded(hwnd)` is True and below click-through
+    overlays, which WindowFromPoint cannot do for pins that take mouse input themselves.
+    """
+    for hwnd in list_app_windows():
+        try:
+            rect = wintypes.RECT()
+            with _PhysicalDpiContext():
+                if not _user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+                    continue
+            if not (rect.left <= x < rect.right and rect.top <= y < rect.bottom):
+                continue
+            style = int(_user32.GetWindowLongW(wintypes.HWND(hwnd), GWL_EXSTYLE))
+            if style & WS_EX_LAYERED and style & WS_EX_TRANSPARENT:
+                continue
+        except Exception:
+            continue  # e.g. a window that just closed
+        if not is_excluded(hwnd):
+            return hwnd
+    return None
 
 
 class _TargetDpiContext:

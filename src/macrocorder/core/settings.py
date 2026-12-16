@@ -76,7 +76,7 @@ class AppSettings:
     jitter_time_ms: int = 25
     jitter_pos_px: int = 3
     ghost_shield: bool = True  # block stray clicks on Ghost BG targets (settings.json only)
-    follow_host: bool = False  # mirror playback of another Macrocorder sharing the macros folder
+    follow_host: bool = False  # loaded from old files only: Follow Host is never saved, see to_dict()
 
     def reset_hotkeys(self) -> None:
         self.hotkey_record = DEFAULT_RECORD_HOTKEY
@@ -84,7 +84,8 @@ class AppSettings:
         self.hotkey_emergency_stop = DEFAULT_STOP_HOTKEY
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        # Follow Host turns the record / play hotkeys off, so it must not silently outlive a session
+        return {**asdict(self), "follow_host": False}
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> AppSettings:

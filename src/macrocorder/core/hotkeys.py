@@ -68,7 +68,26 @@ _OEM_VK_TO_NAME: dict[int, str] = {
     0xDC: "\\",
     0xDD: "]",
     0xDE: "'",
+    0xDF: "`",  # VK_OEM_8: the backtick key on UK layouts
 }
+
+
+def vk_to_key_token(vk: int | None) -> str | None:
+    """Hotkey token of a Windows virtual-key code, or None for keys without a fixed token.
+
+    Shared by hotkey capture (Qt) and the global listener (pynput), so a captured key always
+    matches at runtime, whatever character the keyboard layout or Shift gives it. Numpad digits
+    share the tokens of the digit row.
+    """
+    if not vk:
+        return None
+    if 0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A:
+        return chr(vk)
+    if 0x60 <= vk <= 0x69:
+        return chr(vk - 0x30)
+    if 0x70 <= vk <= 0x87:
+        return f"F{vk - 0x6F}"
+    return _OEM_VK_TO_NAME.get(vk)
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,14 +163,9 @@ def pynput_key_to_token(key: keyboard.Key | keyboard.KeyCode | None) -> str | No
         return normalize_key_token(name)
 
     # KeyCode: prioritize Windows VK so Ctrl+A / Ctrl+R resolve to 'A' / 'R' instead of control chars
-    vk = getattr(key, "vk", None)
-    if vk is not None:
-        if 0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A:
-            return chr(vk)
-        if 0x70 <= vk <= 0x87:
-            return f"F{vk - 0x6F}"
-        if vk in _OEM_VK_TO_NAME:
-            return _OEM_VK_TO_NAME[vk]
+    token = vk_to_key_token(getattr(key, "vk", None))
+    if token is not None:
+        return token
 
     char = getattr(key, "char", None)
     if char and len(char) == 1 and char.isprintable() and not char.isspace():

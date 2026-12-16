@@ -9,10 +9,15 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from pynput import keyboard  # noqa: E402
+from PySide6.QtCore import QEvent, Qt  # noqa: E402
+from PySide6.QtGui import QKeyEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
+from macrocorder.core.hotkeys import GlobalHotkeyManager, pynput_key_to_token, vk_to_key_token  # noqa: E402
 from macrocorder.core.settings import SettingsStore  # noqa: E402
 from macrocorder.ui import main_window as mw  # noqa: E402
+from macrocorder.ui.settings_panel import qt_key_event_to_hotkey  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -104,3 +109,45 @@ def test_jitter_values_persist(window, tmp_path: Path) -> None:
     window.jitter_px_spin.setValue(50)
     saved = SettingsStore(tmp_path / "settings.json").load()
     assert (saved.jitter_enabled, saved.jitter_time_ms, saved.jitter_pos_px) == (True, 1000, 50)
+
+
+# ---------------------------------------------------------------------------
+# Hotkey capture (Qt) and the global listener (pynput) agree on every key
+# ---------------------------------------------------------------------------
+def _qt_key(key: int, vk: int, text: str = "", mods=Qt.KeyboardModifier.NoModifier) -> QKeyEvent:
+    return QKeyEvent(QEvent.Type.KeyPress, key, mods, 0, vk, 0, text)
+
+
+OEM_TOKENS = {
+    0xC0: "`", 0xDF: "`", 0xBA: ";", 0xBB: "=", 0xBC: ",", 0xBD: "-", 0xBE: ".", 0xBF: "/",
+    0xDB: "[", 0xDC: "\\", 0xDD: "]", 0xDE: "'",
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("vk, token", [*OEM_TOKENS.items(), *((0x60 + i, str(i)) for i in range(10))])
+def test_captured_key_matches_the_global_listener(vk: int, token: str) -> None:
+    assert vk_to_key_token(vk) == token
+    assert pynput_key_to_token(keyboard.KeyCode(vk=vk)) == token
+    # Neither the layout's character nor Shift's may change the token
+    for key, text in ((0, ""), (int(Qt.Key.Key_AsciiTilde), "~"), (int(Qt.Key.Key_unknown), "x")):
+        assert qt_key_event_to_hotkey(_qt_key(key, vk, text)) == token
+    captured = qt_key_event_to_hotkey(_qt_key(0, vk, "~", Qt.KeyboardModifier.ShiftModifier))
+    assert captured == f"Shift+{token}"
+
+    fired = []
+    manager = GlobalHotkeyManager(lambda: None, lambda: fired.append(1), lambda: None, play_hotkey=captured)
+    manager._handle_press(keyboard.Key.shift)
+    manager._handle_press(keyboard.KeyCode(vk=vk))
+    assert fired == [1]
+
+
+def test_vk_tokens_of_letters_function_keys_and_fallbacks() -> None:
+    assert [vk_to_key_token(v) for v in (0x30, 0x39, 0x41, 0x5A, 0x70, 0x87)] == ["0", "9", "A", "Z", "F1", "F24"]
+    assert vk_to_key_token(None) is vk_to_key_token(0) is vk_to_key_token(0xE2) is None
+    # Keys without a fixed token keep using the character, as before
+    assert pynput_key_to_token(keyboard.KeyCode(vk=0x6A, char="*")) == "*"
+    assert qt_key_event_to_hotkey(_qt_key(int(Qt.Key.Key_Asterisk), 0x6A, "*")) == "*"
+    # Events without a native key code, and modifiers alone
+    assert qt_key_event_to_hotkey(_qt_key(int(Qt.Key.Key_R), 0)) == "R"
+    assert qt_key_event_to_hotkey(_qt_key(int(Qt.Key.Key_Shift), 0xA0)) is None
+    assert qt_key_event_to_hotkey(_qt_key(int(Qt.Key.Key_Escape), 0x1B)) == "Esc"

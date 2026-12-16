@@ -773,3 +773,80 @@ def test_pins_get_relative_coords_until_dragged(app: QApplication, window) -> No
         app.sendEvent(pin, QMouseEvent(kind, QPointF(5, 5), pos, btn, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
     assert pin.target.rel_x is None
     assert rel() != (0.9, 0.9)
+
+
+# ---------------------------------------------------------------------------
+# Auto-target: the window under Target Pin #1
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("start", ["toggle_play", "_on_hotkey_play"])
+@pytest.mark.parametrize("closed_target", [False, True])
+def test_play_targets_the_window_under_pin_1(app: QApplication, window, monkeypatch, start, closed_target) -> None:
+    asked = []
+
+    def find(x, y, is_excluded):
+        asked.append((x, y, is_excluded))
+        return A
+
+    monkeypatch.setattr(mw, "find_window_at_point_excluding", find)
+    if closed_target:
+        window._target_hwnd = 0x9999  # no longer exists
+    window._target_overlay.load_targets([ClickTarget(x=300, y=350), ClickTarget(x=500, y=350)])
+    getattr(window, start)()
+    assert asked == [(300, 350, window._is_own_window)]
+    assert window._player.is_playing and window._playing_config.target_hwnd == A
+    assert window._target_hwnd == A and window.target_window_lbl.text() == "Win1000"
+    assert window.toast_label.text() == "Ghost target: Win1000"
+    assert [(e.rel_x, e.rel_y) for e in window._current_recording.events[::2]] == [(0.25, 0.5), (0.5, 0.5)]
+    window._on_emergency_stop()
+    window.toggle_play()  # the target is kept
+    assert len(asked) == 1
+    window._on_emergency_stop()
+
+
+def test_play_without_a_window_under_pin_1_or_without_pins(window, monkeypatch) -> None:
+    asked = []
+    monkeypatch.setattr(mw, "find_window_at_point_excluding", lambda *a: asked.append(a))
+    window._current_recording = MacroRecording(events=_click(0.0, 0.5, 0.5))
+    window.toggle_play()
+    assert asked == [] and "click Pick Window" in window.toast_label.text()
+    window._target_overlay.load_targets([ClickTarget(x=300, y=350)])
+    window.toggle_play()
+    assert len(asked) == 1 and not window._player.is_playing and window._target_hwnd is None
+    assert "click Pick Window" in window.toast_label.text()
+
+
+def test_auto_target_skips_own_windows(window, monkeypatch) -> None:
+    own = int(window.winId())
+    pids = {A: os.getpid(), own: 1, B: 1}  # A: e.g. a pin, shield or dialog of this process
+    monkeypatch.setattr(mw, "get_window_process_id", pids.get)
+    monkeypatch.setattr(
+        mw, "find_window_at_point_excluding", lambda _x, _y, skip: next((h for h in (own, A, B) if not skip(h)), None)
+    )
+    window._target_overlay.load_targets([ClickTarget(x=1100, y=300)])
+    window.toggle_play()
+    assert window._target_hwnd == B and window._player.is_playing
+    window._on_emergency_stop()
+
+
+def test_find_window_at_point_excluding(desk: FakeDesktop, monkeypatch) -> None:
+    overlay, gone = 0x4000, 0x5000
+    desk.rects = {overlay: (0, 0, 3000, 3000), A: (100, 50, 800, 600), B: (-500, 0, 2000, 1000)}
+    styles = {overlay: w.WS_EX_LAYERED | w.WS_EX_TRANSPARENT}
+
+    def window_rect(h, ref):
+        if _int_handle(h) not in desk.rects:
+            return 0
+        left, top, width, height = desk.rects[_int_handle(h)]
+        ref._obj.left, ref._obj.top, ref._obj.right, ref._obj.bottom = left, top, left + width, top + height
+        return 1
+
+    desk.GetWindowRect = window_rect
+    desk.GetWindowLongW = lambda h, _index: styles.get(_int_handle(h), 0)
+    monkeypatch.setattr(w, "list_app_windows", lambda: [gone, overlay, A, B])
+    find = w.find_window_at_point_excluding
+    assert find(100, 50, lambda _h: False) == A  # topmost; left / top edges are inside
+    assert find(900, 50, lambda _h: False) == B  # right edge is outside
+    assert find(100, 50, lambda h: h == A) == B
+    assert find(-500, 999, lambda _h: False) == B
+    assert find(100, 50, lambda _h: True) is None
+    assert find(2500, 2500, lambda _h: False) is None

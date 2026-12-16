@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from macrocorder.core.hotkeys import MODIFIER_ORDER, canonicalize_hotkey
+from macrocorder.core.hotkeys import MODIFIER_ORDER, canonicalize_hotkey, vk_to_key_token
 from macrocorder.core.settings import (
     DEFAULT_PLAY_HOTKEY,
     DEFAULT_RECORD_HOTKEY,
@@ -63,7 +63,7 @@ _QT_MODIFIER_KEYS = {
 def qt_key_event_to_hotkey(event: QKeyEvent) -> str | None:
     """Convert a Qt QKeyEvent into a canonical hotkey string (e.g., 'F8', 'Ctrl+Shift+R')."""
     qt_key = int(event.key())
-    if qt_key in _QT_MODIFIER_KEYS or qt_key == 0 or qt_key == int(Qt.Key.Key_unknown):
+    if qt_key in _QT_MODIFIER_KEYS:
         return None
 
     mods: list[str] = []
@@ -75,7 +75,8 @@ def qt_key_event_to_hotkey(event: QKeyEvent) -> str | None:
     if qt_mods & Qt.KeyboardModifier.AltModifier:
         mods.append("Alt")
 
-    key_token: str | None = _QT_KEY_TO_TOKEN.get(qt_key)
+    # Same virtual-key mapping as the global listener; event.text() would give "~" for Shift+`
+    key_token: str | None = _QT_KEY_TO_TOKEN.get(qt_key) or vk_to_key_token(event.nativeVirtualKey())
     if key_token is None:
         if int(Qt.Key.Key_A) <= qt_key <= int(Qt.Key.Key_Z):
             key_token = chr(qt_key)
