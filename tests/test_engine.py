@@ -473,10 +473,12 @@ def test_timing_jitter_non_cumulative_and_preserves_holds() -> None:
 class ConfigurableFakeBackend(FakeInputBackend):
     def __init__(self) -> None:
         super().__init__()
-        self.configured: list[tuple[PlaybackMode, int | None]] = []
+        self.configured: list[tuple[PlaybackMode, int | None, tuple[int, ...]]] = []
 
-    def configure(self, mode: PlaybackMode, target_hwnd: int | None = None) -> None:
-        self.configured.append((mode, target_hwnd))
+    def configure(
+        self, mode: PlaybackMode, target_hwnd: int | None = None, follower_hwnds: tuple[int, ...] = ()
+    ) -> None:
+        self.configured.append((mode, target_hwnd, follower_hwnds))
 
 
 def test_player_configures_backend_playback_mode(monkeypatch) -> None:
@@ -485,10 +487,10 @@ def test_player_configures_backend_playback_mode(monkeypatch) -> None:
     backend = ConfigurableFakeBackend()
     done = threading.Event()
     player = MacroPlayer(backend=backend, on_finished=lambda _ok: done.set())
-    cfg = PlaybackConfig(speed=4.0, playback_mode=PlaybackMode.BACKGROUND, target_hwnd=0xBEEF)
+    cfg = PlaybackConfig(speed=4.0, playback_mode=PlaybackMode.BACKGROUND, target_hwnd=0xBEEF, follower_hwnds=(0xCAFE,))
     assert player.play(_sample_recording(), cfg)
     assert done.wait(timeout=3.0)
-    assert backend.configured == [(PlaybackMode.BACKGROUND, 0xBEEF)]
+    assert backend.configured == [(PlaybackMode.BACKGROUND, 0xBEEF, (0xCAFE,))]
     assert len(backend.dispatched) == 5
     assert player.stop_reason is None
 

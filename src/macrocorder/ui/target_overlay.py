@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 from PySide6.QtCore import QObject, QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
@@ -26,7 +27,7 @@ from PySide6.QtWidgets import (
 from macrocorder.core.models import ClickTarget
 from macrocorder.core.win32_input import get_window_center_physical, set_window_click_through
 from macrocorder.ui import icons
-from macrocorder.ui.themes import ThemePalette
+from macrocorder.ui.themes import ThemePalette, build_menu_stylesheet
 
 
 class TargetPinWidget(QWidget):
@@ -155,6 +156,8 @@ class TargetPinWidget(QWidget):
         if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
             self.move(event.globalPosition().toPoint() - self._drag_offset)
             self.sync_target_from_window()
+            # A saved window-relative position no longer describes where the user put the pin
+            self._target.rel_x = self._target.rel_y = None
             self.moved.emit(self._index)
             event.accept()
 
@@ -168,27 +171,7 @@ class TargetPinWidget(QWidget):
 
     def _open_context_menu(self, global_pos: QPoint) -> None:
         menu = QMenu(self)
-        t = self._theme
-        menu.setStyleSheet(
-            f"""
-            QMenu {{
-                background-color: {t.card_bg};
-                color: {t.text_primary};
-                border: 1px solid {t.border};
-                border-radius: 10px;
-                padding: 4px;
-                font-size: 12px;
-            }}
-            QMenu::item {{
-                padding: 6px 14px;
-                border-radius: 6px;
-            }}
-            QMenu::item:selected {{
-                background-color: {t.blurple};
-                color: #FFFFFF;
-            }}
-            """
-        )
+        menu.setStyleSheet(build_menu_stylesheet(self._theme))
         act_left = menu.addAction("Left Click")
         act_right = menu.addAction("Right Click")
         act_double = menu.addAction("Double Left Click")
@@ -612,7 +595,7 @@ class TargetOverlayController(QObject):
     def load_targets(self, targets: list[ClickTarget]) -> None:
         self.clear_targets(emit=False)
         for t in targets:
-            copy_t = ClickTarget(x=t.x, y=t.y, button=t.button, delay_ms=t.delay_ms, clicks=t.clicks)
+            copy_t = replace(t)
             pin = self._create_pin(copy_t)
             pin.move_center_to_physical(copy_t.x, copy_t.y)
             if self._pins_visible:

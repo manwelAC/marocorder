@@ -2,10 +2,22 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import math
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
+
+
+def _parse_rel_coords(raw: dict[str, Any]) -> tuple[float | None, float | None]:
+    """Read the optional "rx"/"ry" pair; anything missing or malformed yields (None, None)."""
+    try:
+        u, v = float(raw["rx"]), float(raw["ry"])
+    except (KeyError, TypeError, ValueError):
+        return (None, None)
+    if not (math.isfinite(u) and math.isfinite(v)):
+        return (None, None)
+    return (max(0.0, min(1.0, u)), max(0.0, min(1.0, v)))
 
 
 class EventType(str, Enum):
@@ -45,6 +57,9 @@ class MacroEvent:
     key: str | None = None
     vk: int | None = None
     char: str | None = None
+    # Position inside the target window's client area (0.0..1.0); None = screen position only
+    rel_x: float | None = None
+    rel_y: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -67,10 +82,14 @@ class MacroEvent:
             data["vk"] = int(self.vk)
         if self.char is not None:
             data["char"] = self.char
+        if self.rel_x is not None and self.rel_y is not None:
+            data["rx"] = round(float(self.rel_x), 5)
+            data["ry"] = round(float(self.rel_y), 5)
         return data
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> MacroEvent:
+        rel_x, rel_y = _parse_rel_coords(raw)
         return cls(
             timestamp=float(raw.get("t", 0.0)),
             event_type=EventType(raw["type"]),
@@ -82,6 +101,8 @@ class MacroEvent:
             key=raw.get("key"),
             vk=raw.get("vk"),
             char=raw.get("char"),
+            rel_x=rel_x,
+            rel_y=rel_y,
         )
 
     def display_title(self) -> str:
@@ -140,12 +161,17 @@ class PlaybackConfig:
     target_hwnd: int | None = None
     jitter_time_ms: int = 0
     jitter_pos_px: int = 0
+    follower_hwnds: tuple[int, ...] = ()  # extra Ghost BG windows mirroring target_hwnd
 
     def clamped_speed(self) -> float:
         return max(0.1, min(10.0, float(self.speed)))
 
+    def all_target_hwnds(self) -> tuple[int, ...]:
+        """Primary + follower HWNDs, primary first, without zeros or duplicates."""
+        return tuple(dict.fromkeys(int(h) for h in (self.target_hwnd, *self.follower_hwnds) if h))
+
     def to_dict(self) -> dict[str, Any]:
-        # target_hwnd is runtime-only (HWNDs are per-session) and is never serialized.
+        # target_hwnd / follower_hwnds are runtime-only (HWNDs are per-session): never serialized.
         return {
             "speed": float(self.speed),
             "loop_mode": self.loop_mode.value,
@@ -196,24 +222,34 @@ class ClickTarget:
     button: str = "left"      # "left", "right", "middle"
     delay_ms: int = 200       # pause after this target before moving to the next
     clicks: int = 1           # 1 = single click, 2 = double click
+    # Position inside the target window's client area (0.0..1.0); None = screen position only
+    rel_x: float | None = None
+    rel_y: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "x": int(self.x),
             "y": int(self.y),
             "button": self.button,
             "delay_ms": max(10, int(self.delay_ms)),
             "clicks": max(1, min(3, int(self.clicks))),
         }
+        if self.rel_x is not None and self.rel_y is not None:
+            data["rx"] = round(float(self.rel_x), 5)
+            data["ry"] = round(float(self.rel_y), 5)
+        return data
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> ClickTarget:
+        rel_x, rel_y = _parse_rel_coords(raw)
         return cls(
             x=int(raw.get("x", 0)),
             y=int(raw.get("y", 0)),
             button=str(raw.get("button", "left")),
             delay_ms=max(10, int(raw.get("delay_ms", 200))),
             clicks=max(1, min(3, int(raw.get("clicks", 1)))),
+            rel_x=rel_x,
+            rel_y=rel_y,
         )
 
 
@@ -237,6 +273,8 @@ def targets_to_recording(
                     x=int(tgt.x),
                     y=int(tgt.y),
                     button=tgt.button,
+                    rel_x=tgt.rel_x,
+                    rel_y=tgt.rel_y,
                 )
             )
             t += click_hold_sec
@@ -247,6 +285,8 @@ def targets_to_recording(
                     x=int(tgt.x),
                     y=int(tgt.y),
                     button=tgt.button,
+                    rel_x=tgt.rel_x,
+                    rel_y=tgt.rel_y,
                 )
             )
             if c < click_count - 1:
@@ -257,7 +297,7 @@ def targets_to_recording(
     return MacroRecording(
         name=name,
         events=events,
-        targets=[ClickTarget(x=tg.x, y=tg.y, button=tg.button, delay_ms=tg.delay_ms, clicks=tg.clicks) for tg in targets],
+        targets=[replace(tg) for tg in targets],
     )
 
 

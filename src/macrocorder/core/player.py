@@ -53,11 +53,15 @@ class MacroPlayer:
         on_progress: Callable[[PlaybackProgress], None] | None = None,
         on_state_change: Callable[[bool], None] | None = None,
         on_finished: Callable[[bool], None] | None = None,
+        on_inactive_targets: Callable[[tuple[int, ...]], None] | None = None,
     ) -> None:
         self._backend: InputBackend = backend or Win32InputBackend()
         self._on_progress = on_progress
         self._on_state_change = on_state_change
         self._on_finished = on_finished
+        # Ghost BG with followers: called with the currently closed / minimized HWNDs whenever
+        # that set changes while at least one other window keeps playing
+        self._on_inactive_targets = on_inactive_targets
         self._rng = random.Random()
 
         self._lock = threading.Lock()
@@ -65,6 +69,7 @@ class MacroPlayer:
         self._thread: threading.Thread | None = None
         self._playing = False
         self._stop_reason: str | None = None
+        self._inactive_targets: tuple[int, ...] = ()
 
     @property
     def is_playing(self) -> bool:
@@ -86,6 +91,7 @@ class MacroPlayer:
                 return False
             self._playing = True
             self._stop_reason = None
+            self._inactive_targets = ()
             self._stop_event.clear()
 
         cfg = config or PlaybackConfig()
@@ -96,7 +102,7 @@ class MacroPlayer:
         configure = getattr(self._backend, "configure", None)
         if callable(configure):
             try:
-                configure(cfg.playback_mode, cfg.target_hwnd)
+                configure(cfg.playback_mode, cfg.target_hwnd, cfg.follower_hwnds)
             except Exception:
                 with self._lock:
                     self._playing = False
@@ -139,21 +145,33 @@ class MacroPlayer:
                 time.sleep(min(0.001, remaining))
 
     @staticmethod
-    def _ghost_target_problem(config: PlaybackConfig) -> str | None:
-        """Ghost BG only: STOP_TARGET_* when the target window is gone or minimized."""
-        if config.playback_mode != PlaybackMode.BACKGROUND or not config.target_hwnd:
-            return None
-        if not is_window_valid(config.target_hwnd):
+    def _ghost_target_problem(hwnd: int) -> str | None:
+        """STOP_TARGET_* when the window is gone or minimized, None while it can receive input."""
+        if not is_window_valid(hwnd):
             return STOP_TARGET_CLOSED
-        if is_window_minimized(config.target_hwnd):
+        if is_window_minimized(hwnd):
             return STOP_TARGET_MINIMIZED
         return None
 
-    def _abort_if_target_lost(self, config: PlaybackConfig) -> bool:
-        """Record the stop reason and return True when Ghost BG playback must stop."""
-        problem = self._ghost_target_problem(config)
-        if problem is None:
+    def _abort_if_targets_lost(self, targets: tuple[int, ...]) -> bool:
+        """Record the stop reason and return True when no Ghost BG target is usable anymore.
+
+        While at least one window is left, playback continues and changes to the set of
+        unusable windows are only reported.
+        """
+        if not targets:
             return False
+        problems = {hwnd: p for hwnd in targets if (p := self._ghost_target_problem(hwnd)) is not None}
+        if len(problems) < len(targets):
+            inactive = tuple(problems)
+            if inactive != self._inactive_targets:
+                self._inactive_targets = inactive
+                if self._on_inactive_targets:
+                    self._on_inactive_targets(inactive)
+            return False
+        # "Closed" only when every window is gone: a minimized one can still be restored
+        any_minimized = STOP_TARGET_MINIMIZED in problems.values()
+        problem = STOP_TARGET_MINIMIZED if any_minimized else STOP_TARGET_CLOSED
         with self._lock:
             self._stop_reason = problem
         self._stop_event.set()
@@ -198,26 +216,42 @@ class MacroPlayer:
             prev = target
         return offsets
 
-    def _humanize_position(
+    def _schedule(
+        self, events: list[MacroEvent], speed: float, jitter_sec: float, window_count: int
+    ) -> list[tuple[float, int, int]]:
+        """One loop as (dispatch time, event index, window index), in dispatch order.
+
+        Every window gets its own _plan_offsets() draw, so with timing jitter on, windows
+        drift apart while event order and press/release pairing still hold within each of
+        them. Without jitter they all act together, primary first.
+        """
+        plan = [
+            (when, idx, win)
+            for win in range(window_count)
+            for idx, when in enumerate(self._plan_offsets(events, speed, jitter_sec))
+        ]
+        plan.sort()
+        return plan
+
+    def _click_offset(
         self,
         ev: MacroEvent,
         pos_px: int,
         active_offsets: dict[str, tuple[int, int]],
-    ) -> MacroEvent:
-        """Apply one shared random (dx, dy) per click sequence (MOUSE_DOWN + matching MOUSE_UP)."""
+    ) -> tuple[int, int]:
+        """One shared random (dx, dy) per click sequence (MOUSE_DOWN + matching MOUSE_UP)."""
         if pos_px <= 0:
-            return ev
+            return (0, 0)
         if ev.event_type == EventType.MOUSE_DOWN:
             offset = self._jitter_offset(pos_px)
             active_offsets[ev.button or "left"] = offset
-            return self._offset_event(ev, offset)
+            return offset
         if ev.event_type == EventType.MOUSE_UP:
-            offset = active_offsets.pop(ev.button or "left", (0, 0))
-            return self._offset_event(ev, offset)
+            return active_offsets.pop(ev.button or "left", (0, 0))
         if ev.event_type == EventType.MOUSE_MOVE and active_offsets:
             # Keep drags coherent: moves while a button is held follow that click's offset
-            return self._offset_event(ev, next(reversed(active_offsets.values())))
-        return ev
+            return next(reversed(active_offsets.values()))
+        return (0, 0)
 
     def _run_loop(self, events: list[MacroEvent], config: PlaybackConfig) -> None:
         completed_normally = False
@@ -233,6 +267,12 @@ class MacroPlayer:
         else:
             total_loops = None
 
+        targets = config.all_target_hwnds() if config.playback_mode == PlaybackMode.BACKGROUND else ()
+        # A backend that can address one window at a time gets an own schedule and own click
+        # jitter per window; any other backend (or mode) gets each event exactly once.
+        dispatch_to = getattr(self._backend, "dispatch_to", None) if targets else None
+        window_count = len(targets) if dispatch_to is not None else 1
+
         try:
             if config.start_delay_ms > 0:
                 if not self._interruptible_sleep(config.start_delay_ms / 1000.0):
@@ -245,27 +285,35 @@ class MacroPlayer:
                     break
 
                 loop_idx += 1
-                offsets = self._plan_offsets(events, speed, jitter_time_sec)
+                schedule = self._schedule(events, speed, jitter_time_sec, window_count)
                 loop_start = time.perf_counter()
-                active_offsets: dict[str, tuple[int, int]] = {}
+                active_offsets: list[dict[str, tuple[int, int]]] = [{} for _ in range(window_count)]
+                last_reported = -1
 
-                for idx, ev in enumerate(events):
+                for when, idx, win in schedule:
                     if self._stop_event.is_set():
                         return
 
-                    wait_sec = offsets[idx] - (time.perf_counter() - loop_start)
+                    wait_sec = when - (time.perf_counter() - loop_start)
                     if wait_sec > 0.0:
                         if not self._interruptible_sleep(wait_sec):
                             return
 
-                    # Ghost BG: closing or minimizing the target mid-run stops playback
+                    # Ghost BG: losing every target window mid-run stops playback
                     # (held input is released in the finally block below).
-                    if self._abort_if_target_lost(config):
+                    if self._abort_if_targets_lost(targets):
                         return
 
-                    self._backend.dispatch(self._humanize_position(ev, jitter_pos_px, active_offsets))
+                    ev = events[idx]
+                    offset = self._click_offset(ev, jitter_pos_px, active_offsets[win])
+                    if dispatch_to is not None:
+                        dispatch_to(targets[win], ev, offset)
+                    else:
+                        self._backend.dispatch(self._offset_event(ev, offset))
 
-                    if self._on_progress:
+                    # Progress follows whichever window reaches an event first
+                    if self._on_progress and idx > last_reported:
+                        last_reported = idx
                         ratio = (idx + 1) / max(1, total_events)
                         self._on_progress(
                             PlaybackProgress(

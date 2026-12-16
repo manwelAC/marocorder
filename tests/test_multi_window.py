@@ -1,0 +1,573 @@
+"""Window-relative coordinates, multi-window Ghost BG broadcast, followers UI and Ghost Shield.
+
+All Win32 calls are faked, so nothing touches the real desktop.
+"""
+
+from __future__ import annotations
+
+import os
+import random
+import sys
+import threading
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Win32 backend tests")
+
+from PySide6.QtCore import QEvent, QPointF, Qt  # noqa: E402
+from PySide6.QtGui import QMouseEvent  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from macrocorder.core import player as player_mod  # noqa: E402
+from macrocorder.core import win32_input as w  # noqa: E402
+from macrocorder.core.models import (  # noqa: E402
+    ClickTarget,
+    EventType,
+    LoopMode,
+    MacroEvent,
+    MacroRecording,
+    PlaybackConfig,
+    PlaybackMode,
+    targets_to_recording,
+)
+from macrocorder.core.settings import AppSettings  # noqa: E402
+from macrocorder.ui import ghost_shield as gs  # noqa: E402
+from macrocorder.ui import main_window as mw  # noqa: E402
+
+A, B, C = 0x1000, 0x2000, 0x3000
+
+
+def _int_handle(h) -> int:
+    return int(getattr(h, "value", h) or 0)
+
+
+class FakeDesktop:
+    """user32 stand-in: top-level windows without child controls, at 100% scaling."""
+
+    def __init__(self) -> None:
+        # hwnd -> client rect (left, top, width, height)
+        self.rects = {A: (100, 50, 800, 600), B: (1000, 200, 400, 300), C: (0, 700, 1600, 1200)}
+        self.minimized: set[int] = set()
+        self.posts: list[tuple[int, int, int, int]] = []
+
+    def close(self, hwnd: int) -> None:
+        del self.rects[hwnd]
+
+    def IsWindow(self, h):
+        return int(_int_handle(h) in self.rects)
+
+    def IsIconic(self, h):
+        return int(_int_handle(h) in self.minimized)
+
+    def GetClientRect(self, h, ref):
+        r = ref._obj
+        r.left = r.top = 0
+        r.right, r.bottom = self.rects[_int_handle(h)][2:]
+        return 1
+
+    def ClientToScreen(self, h, ref):
+        left, top, *_ = self.rects[_int_handle(h)]
+        ref._obj.x += left
+        ref._obj.y += top
+        return 1
+
+    def ScreenToClient(self, h, ref):
+        left, top, *_ = self.rects[_int_handle(h)]
+        ref._obj.x -= left
+        ref._obj.y -= top
+        return 1
+
+    def ChildWindowFromPointEx(self, *_args):
+        return None
+
+    def MapVirtualKeyW(self, *_args):
+        return 0
+
+    def PostMessageW(self, h, msg, wparam, lparam):
+        self.posts.append((_int_handle(h), msg, wparam, lparam))
+        return 1
+
+    def to(self, hwnd: int, *msgs: int) -> list[tuple[int, int]]:
+        """(message, lParam) pairs posted to `hwnd`, optionally only those messages."""
+        return [(m, lp) for h, m, _wp, lp in self.posts if h == hwnd and (not msgs or m in msgs)]
+
+
+@pytest.fixture
+def desk(monkeypatch) -> FakeDesktop:
+    fake = FakeDesktop()
+    monkeypatch.setattr(w, "_user32", fake)
+    monkeypatch.setattr(w, "_DPI_CONTEXT_FUNCS_AVAILABLE", False)
+    monkeypatch.setattr(w, "_PHYS_TO_LOGICAL_AVAILABLE", False)
+    return fake
+
+
+def _ev(kind: EventType, t: float = 0.0, **kw) -> MacroEvent:
+    return MacroEvent(timestamp=t, event_type=kind, **kw)
+
+
+def _click(t: float, u: float, v: float, hold: float = 0.01) -> list[MacroEvent]:
+    pos = dict(x=1, y=1, button="left", rel_x=u, rel_y=v)
+    return [_ev(EventType.MOUSE_DOWN, t, **pos), _ev(EventType.MOUSE_UP, t + hold, **pos)]
+
+
+# ---------------------------------------------------------------------------
+# Models
+# ---------------------------------------------------------------------------
+def test_rel_coords_roundtrip_and_backward_compat() -> None:
+    ev = _ev(EventType.MOUSE_DOWN, x=10, y=20, button="left", rel_x=1 / 3, rel_y=0.5)
+    raw = ev.to_dict()
+    assert (raw["rx"], raw["ry"]) == (0.33333, 0.5)
+    loaded = MacroEvent.from_dict(raw)
+    assert (loaded.rel_x, loaded.rel_y) == (0.33333, 0.5)
+
+    tgt = ClickTarget(x=1, y=2, rel_x=0.25, rel_y=0.75)
+    assert ClickTarget.from_dict(tgt.to_dict()) == tgt
+
+    # Macros without the fields load as before and never gain them
+    for cls, old in ((MacroEvent, {"t": 0.0, "type": "mouse_down", "x": 1, "y": 2}), (ClickTarget, {"x": 1, "y": 2})):
+        obj = cls.from_dict(old)
+        assert (obj.rel_x, obj.rel_y) == (None, None)
+        assert not {"rx", "ry"} & obj.to_dict().keys()
+        # Incomplete or malformed pairs are ignored as a whole
+        for bad in ({"rx": 0.5}, {"rx": "junk", "ry": 0.5}, {"rx": float("nan"), "ry": 0.5}, {"rx": None, "ry": None}):
+            assert cls.from_dict({**old, **bad}).rel_x is None
+
+
+def test_targets_to_recording_copies_rel_coords() -> None:
+    rec = targets_to_recording([ClickTarget(x=1, y=2, clicks=2, rel_x=0.1, rel_y=0.2), ClickTarget(x=3, y=4)])
+    assert [(e.rel_x, e.rel_y) for e in rec.events] == [(0.1, 0.2)] * 4 + [(None, None)] * 2
+    assert (rec.targets[0].rel_x, rec.targets[0].rel_y) == (0.1, 0.2)
+
+
+def test_playback_config_followers_are_runtime_only_and_deduplicated() -> None:
+    cfg = PlaybackConfig(target_hwnd=A, follower_hwnds=(B, A, 0, C, B))
+    assert cfg.all_target_hwnds() == (A, B, C)
+    assert "follower_hwnds" not in cfg.to_dict()
+    assert PlaybackConfig.from_dict(cfg.to_dict()).all_target_hwnds() == ()
+
+
+# ---------------------------------------------------------------------------
+# Normalized mapping
+# ---------------------------------------------------------------------------
+def test_normalized_mapping_across_windows(desk: FakeDesktop) -> None:
+    assert w.get_client_rect_screen(A) == (100, 50, 800, 600)
+    uv = w.screen_to_normalized_client(A, 300, 350)
+    assert uv == (0.25, 0.5)
+    assert w.normalized_client_to_screen(A, *uv) == (300, 350)
+    assert w.normalized_client_to_screen(B, *uv) == (1100, 350)
+    assert w.normalized_client_to_screen(C, *uv) == (400, 1300)
+
+    # Clamped in both directions; the far edge is still a pixel inside the window
+    assert w.screen_to_normalized_client(A, -500, 9999) == (0.0, 1.0)
+    assert w.normalized_client_to_screen(A, 1.0, 1.0) == (899, 649)
+
+    # Every pixel of an unmoved window survives the round trip exactly
+    desk.rects[A] = (-1917, 31, 1366, 701)
+    for x in range(-1917, -1917 + 1366):
+        assert w.normalized_client_to_screen(A, *w.screen_to_normalized_client(A, x, 400)) == (x, 400)
+
+
+def test_normalized_mapping_unavailable_windows(desk: FakeDesktop) -> None:
+    desk.minimized.add(A)
+    desk.rects[B] = (0, 0, 0, 300)
+    desk.close(C)
+    for hwnd in (A, B, C, None, 0):
+        assert w.screen_to_normalized_client(hwnd, 10, 10) is None
+        assert w.normalized_client_to_screen(hwnd, 0.5, 0.5) is None
+
+
+# ---------------------------------------------------------------------------
+# Backend broadcast
+# ---------------------------------------------------------------------------
+def test_broadcast_posts_scaled_coords_to_every_window(desk: FakeDesktop) -> None:
+    b = w.Win32InputBackend(PlaybackMode.BACKGROUND, A, (B, C))
+    for ev in _click(0.0, 0.25, 0.5):
+        b.dispatch(ev)
+    b.dispatch(_ev(EventType.KEY_DOWN, vk=0x41))
+    b.dispatch(_ev(EventType.KEY_UP, vk=0x41))
+    for hwnd, client in ((A, (200, 300)), (B, (100, 150)), (C, (400, 600))):
+        lp = w.make_lparam(*client)
+        assert desk.to(hwnd) == [
+            (w.WM_MOUSEMOVE, lp),
+            (w.WM_LBUTTONDOWN, lp),
+            (w.WM_MOUSEMOVE, lp),
+            (w.WM_LBUTTONUP, lp),
+            (w.WM_KEYDOWN, 1),
+            (w.WM_KEYUP, 1 | (1 << 30) | (1 << 31)),
+        ]
+
+
+def test_release_all_held_covers_every_window(desk: FakeDesktop) -> None:
+    b = w.Win32InputBackend(PlaybackMode.BACKGROUND, A, (B,))
+    b.dispatch(_click(0.0, 0.5, 0.5)[0])
+    b.dispatch(_ev(EventType.KEY_DOWN, vk=0x41))
+    desk.posts.clear()
+    b.release_all_held()
+    for hwnd, client in ((A, (400, 300)), (B, (200, 150))):
+        assert [m for m, _lp in desk.to(hwnd)] == [w.WM_LBUTTONUP, w.WM_KEYUP]
+        assert desk.to(hwnd)[0][1] == w.make_lparam(*client)
+    desk.posts.clear()
+    b.release_all_held()
+    assert desk.posts == []
+
+
+def test_events_without_rel_coords_reach_only_the_primary(desk: FakeDesktop) -> None:
+    b = w.Win32InputBackend(PlaybackMode.BACKGROUND, A, (B,))
+    for kind in (EventType.MOUSE_MOVE, EventType.MOUSE_DOWN, EventType.MOUSE_UP):
+        b.dispatch(_ev(kind, x=110, y=70, button="left"))
+    b.dispatch(_ev(EventType.MOUSE_SCROLL, x=110, y=70, dy=1))
+    assert desk.to(B) == []
+    assert desk.to(A, w.WM_LBUTTONDOWN, w.WM_LBUTTONUP) == [
+        (w.WM_LBUTTONDOWN, w.make_lparam(10, 20)),
+        (w.WM_LBUTTONUP, w.make_lparam(10, 20)),
+    ]
+    assert len(desk.to(A, w.WM_MOUSEWHEEL)) == 1
+
+    # ... but a drag that began inside and ended outside must not leave a follower's button stuck
+    desk.posts.clear()
+    b.dispatch(_click(0.0, 0.5, 0.5)[0])
+    b.dispatch(_ev(EventType.MOUSE_UP, x=5, y=5, button="left"))
+    assert desk.to(B, w.WM_LBUTTONUP) == [(w.WM_LBUTTONUP, w.make_lparam(200, 150))]
+    assert desk.to(A, w.WM_LBUTTONUP) == [(w.WM_LBUTTONUP, w.make_lparam(-95, -45))]
+
+
+def test_inactive_windows_are_skipped_and_released(desk: FakeDesktop) -> None:
+    b = w.Win32InputBackend(PlaybackMode.BACKGROUND, A, (B, C))
+    down, up = _click(0.0, 0.5, 0.5)
+    b.dispatch(down)
+    desk.minimized.add(B)
+    desk.close(C)
+    desk.posts.clear()
+    b.dispatch(up)
+    assert [m for m, _ in desk.to(B)] == [w.WM_LBUTTONUP]  # released, no hover move
+    assert len(desk.to(A)) == 2
+
+    # Still minimized: nothing at all. Restored: takes part again, without a stray release
+    desk.posts.clear()
+    b.dispatch(down)
+    assert desk.to(B) == []
+    desk.minimized.clear()
+    b.dispatch(up)
+    assert desk.to(B) == []
+    b.dispatch(down)
+    assert [m for m, _ in desk.to(B)] == [w.WM_MOUSEMOVE, w.WM_LBUTTONDOWN]
+
+
+def test_click_follows_moved_primary_and_applies_offset(desk: FakeDesktop) -> None:
+    b = w.Win32InputBackend(PlaybackMode.BACKGROUND, A)
+    desk.rects[A] = (500, 500, 800, 600)
+    b.dispatch_to(A, _click(0.0, 0.5, 0.5)[0], (3, -2))
+    assert desk.to(A, w.WM_LBUTTONDOWN) == [(w.WM_LBUTTONDOWN, w.make_lparam(403, 298))]
+
+
+# ---------------------------------------------------------------------------
+# Player
+# ---------------------------------------------------------------------------
+def _play(events: list[MacroEvent], cfg: PlaybackConfig, **callbacks) -> player_mod.MacroPlayer:
+    done = threading.Event()
+    player = player_mod.MacroPlayer(on_finished=lambda _ok: done.set(), **callbacks)
+    player._rng = random.Random(7)
+    assert player.play(MacroRecording(events=events), cfg)
+    assert done.wait(timeout=5.0)
+    return player
+
+
+def _ghost(*followers: int, **kw) -> PlaybackConfig:
+    return PlaybackConfig(playback_mode=PlaybackMode.BACKGROUND, target_hwnd=A, follower_hwnds=followers, **kw)
+
+
+def test_schedule_staggers_windows_but_keeps_pairing_and_order() -> None:
+    events = [e for i in range(40) for e in _click(i * 0.05, 0.5, 0.5, hold=0.02)]
+    player = player_mod.MacroPlayer()
+    plan = player._schedule(events, 1.0, 0.02, 3)
+    assert plan == sorted(plan)
+    per_window = [[(when, idx) for when, idx, win in plan if win == n] for n in range(3)]
+    for times in per_window:
+        assert [idx for _when, idx in times] == list(range(len(events)))
+        for (down, i), (up, _j) in zip(times[::2], times[1::2]):
+            assert up - down == pytest.approx(0.02)
+            assert 0.0 <= down - events[i].timestamp <= 0.02
+    assert all(a[0] != b[0] for a, b in zip(per_window[0], per_window[1]))
+
+    # Without jitter the windows act together, primary first
+    assert [(idx, win) for _t, idx, win in player._schedule(events[:2], 1.0, 0.0, 2)] == [(0, 0), (0, 1), (1, 0), (1, 1)]
+
+
+def test_player_broadcasts_with_own_pixel_jitter_per_window(desk: FakeDesktop) -> None:
+    progress: list[int] = []
+    events = [e for i in range(20) for e in _click(i * 0.004, 0.5, 0.5, hold=0.002)]
+    _play(events, _ghost(B, jitter_pos_px=5), on_progress=lambda p: progress.append(p.event_index))
+    offsets = {}
+    for hwnd, (cx, cy) in ((A, (400, 300)), (B, (200, 150))):
+        downs = [lp for _m, lp in desk.to(hwnd, w.WM_LBUTTONDOWN)]
+        assert downs == [lp for _m, lp in desk.to(hwnd, w.WM_LBUTTONUP)]  # a click never turns into a drag
+        offsets[hwnd] = [((lp & 0xFFFF) - cx, (lp >> 16) - cy) for lp in downs]
+        assert len(downs) == 20 and all(abs(dx) <= 5 and abs(dy) <= 5 for dx, dy in offsets[hwnd])
+    assert offsets[A] != offsets[B]
+    assert progress == list(range(len(events)))  # once per event, not once per window
+
+
+def test_player_continues_on_remaining_windows_and_reports(desk: FakeDesktop) -> None:
+    reports: list[tuple[int, ...]] = []
+
+    def lose_primary(p) -> None:
+        if p.event_index == 1:
+            desk.rects.pop(A, None)
+
+    events = [e for i in range(3) for e in _click(i * 0.02, 0.5, 0.5)]
+    player = _play(events, _ghost(B), on_progress=lose_primary, on_inactive_targets=reports.append)
+    assert player.stop_reason is None
+    assert reports == [(A,)]
+    assert len(desk.to(B, w.WM_LBUTTONDOWN)) == 3
+    assert len(desk.to(A, w.WM_LBUTTONDOWN)) == 1
+
+
+@pytest.mark.parametrize(
+    ("minimize", "reason"),
+    [(True, player_mod.STOP_TARGET_MINIMIZED), (False, player_mod.STOP_TARGET_CLOSED)],
+)
+def test_player_stops_when_every_window_is_lost(desk: FakeDesktop, minimize: bool, reason: str) -> None:
+    def lose_all(p) -> None:
+        if p.event_index != 1:
+            return
+        desk.rects.pop(A, None)
+        desk.minimized.add(B) if minimize else desk.rects.pop(B, None)
+
+    down, up = _click(0.0, 0.5, 0.5, hold=0.04)
+    events = [down, _ev(EventType.KEY_DOWN, 0.02, vk=0x41), up]
+    player = _play(events, _ghost(B, loop_mode=LoopMode.INFINITE), on_progress=lose_all)
+    assert player.stop_reason == reason
+    if minimize:
+        # Lost while holding the button: released on abort
+        assert [m for m, _ in desk.to(B)] == [w.WM_MOUSEMOVE, w.WM_LBUTTONDOWN, w.WM_LBUTTONUP]
+
+
+# ---------------------------------------------------------------------------
+# Ghost Shield
+# ---------------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def app() -> QApplication:
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture
+def placed(desk: FakeDesktop, monkeypatch) -> list[int]:
+    """Replace the native placement; records which targets a shield was placed over."""
+    calls: list[int] = []
+
+    def place(_shield: int, target: int) -> bool:
+        calls.append(target)
+        return target in desk.rects and target not in desk.minimized
+
+    monkeypatch.setattr(gs, "make_input_shield", lambda _h: None)
+    monkeypatch.setattr(gs, "place_window_over_client", place)
+    return calls
+
+
+def test_ghost_shield_lifecycle(app: QApplication, desk: FakeDesktop, placed: list[int]) -> None:
+    ctl = gs.GhostShieldController()
+    assert not ctl.is_active and ctl.shielded_hwnds() == ()
+    ctl.start((A, B, C))
+    assert ctl.is_active and ctl.shielded_hwnds() == (A, B, C)
+
+    flags = ctl._shields[A].windowFlags()
+    assert flags & Qt.WindowType.FramelessWindowHint and flags & Qt.WindowType.WindowDoesNotAcceptFocus
+    assert flags & Qt.WindowType.WindowType_Mask == Qt.WindowType.Tool
+    assert ctl._shields[A].testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+
+    desk.minimized.add(B)
+    desk.close(C)
+    ctl.sync()
+    assert ctl.shielded_hwnds() == (A,)
+    desk.minimized.clear()
+    desk.rects[C] = (0, 0, 10, 10)  # a recycled HWND is some other window: never shielded again
+    ctl.sync()
+    assert ctl.shielded_hwnds() == (A, B)
+
+    ctl.set_suspended(True)
+    assert ctl.shielded_hwnds() == () and ctl.is_active
+    ctl.set_suspended(False)
+    assert ctl.shielded_hwnds() == (A, B)
+
+    ctl.stop()
+    assert not ctl.is_active and ctl.shielded_hwnds() == ()
+
+
+def test_make_input_shield_styles(monkeypatch) -> None:
+    class FakeStyle:
+        style = w.WS_EX_TRANSPARENT | w.WS_EX_TOPMOST
+
+        def GetWindowLongW(self, _h, _i):
+            return self.style
+
+        def SetWindowLongW(self, _h, _i, value):
+            self.style = value
+
+    fake = FakeStyle()
+    monkeypatch.setattr(w, "_user32", fake)
+    w.make_input_shield(A)
+    assert fake.style == w.WS_EX_TOPMOST | w.WS_EX_LAYERED | w.WS_EX_NOACTIVATE | w.WS_EX_TOOLWINDOW
+
+
+# ---------------------------------------------------------------------------
+# Main window
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def window(app: QApplication, placed, desk: FakeDesktop, tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(mw, "get_window_title", lambda h: f"Win{h:X}")
+    monkeypatch.setattr(mw, "get_root_window_at_point", lambda _x, _y: A)
+    win = mw.MacrocorderWindow(tmp_path / "macros", enable_global_hotkeys=False, settings_path=tmp_path / "s.json")
+    win.show()
+    win.mode_segment.setCurrentIndex(1, animate=False)
+    win.sw_dynamic_island.setChecked(False, animate=False)
+    yield win
+    win.close()
+    win.deleteLater()
+    app.processEvents()
+
+
+def _pick(win, hwnd: int, title: str, follower: bool = False) -> None:
+    win._picking_follower = follower
+    win._on_window_picked(hwnd, title)
+
+
+def test_follower_picker_labels_duplicates_and_clearing(app: QApplication, window) -> None:
+    app.processEvents()
+    assert window.add_follower_btn.isVisible()
+    height = window.options_card.height()
+    window._start_follower_pick()
+    assert window.toast_label.text() == "Pick the main window first"
+    assert window._window_picker is None
+
+    _pick(window, A, "Growtopia")
+    assert window.target_window_lbl.text() == "Growtopia"
+    _pick(window, B, "Second", follower=True)
+    assert window.target_window_lbl.text() == "Growtopia (+1 follower)"
+    for dup in (A, B):
+        _pick(window, dup, "dup", follower=True)
+        assert window.toast_label.text() == "Window already added"
+    _pick(window, C, "Third", follower=True)
+    assert window._follower_hwnds == [B, C]
+    assert window.target_window_lbl.text() == "Growtopia (+2 followers)"
+    assert all(t in window.target_window_lbl.toolTip() for t in ("Growtopia", "Second", "Third"))
+    app.processEvents()
+    assert window.options_card.height() == height
+
+    menu = window._build_follower_menu()
+    actions = {a.text(): a for a in menu.actions() if not a.isSeparator()}
+    assert list(actions) == ["Remove Second", "Remove Third", "Clear followers"]
+    actions["Remove Second"].trigger()
+    assert window._follower_hwnds == [C]
+    actions["Clear followers"].trigger()
+    assert window._follower_hwnds == [] and window.target_window_lbl.text() == "Growtopia"
+    assert not window._build_follower_menu().actions()[-1].isEnabled()
+
+    _pick(window, B, "Second", follower=True)
+    _pick(window, C, "Third")  # a new primary starts over
+    assert window._target_hwnd == C and window._follower_hwnds == []
+
+    window.mode_segment.setCurrentIndex(0, animate=False)
+    assert not window.add_follower_btn.isVisible()
+
+
+def test_recorded_events_get_relative_coords(window, monkeypatch) -> None:
+    def captured(x: int, y: int) -> MacroEvent:
+        ev = _ev(EventType.MOUSE_DOWN, x=x, y=y, button="left")
+        window._bg_on_event(ev)
+        return ev
+
+    assert captured(300, 350).rel_x is None  # no target picked
+    _pick(window, A, "Growtopia")
+    ev = captured(300, 350)
+    assert (ev.x, ev.y, ev.rel_x, ev.rel_y) == (300, 350, 0.25, 0.5)
+    assert captured(99, 350).rel_x is None  # outside the client area
+    monkeypatch.setattr(mw, "get_root_window_at_point", lambda _x, _y: B)
+    assert captured(300, 350).rel_x is None  # another window covers the target there
+
+
+def test_ghost_playback_fills_a_copy_and_shields_targets(app: QApplication, window, desk: FakeDesktop) -> None:
+    _pick(window, A, "Growtopia")
+    _pick(window, B, "Second", follower=True)
+    # An old macro: one click inside the target, one outside of it
+    events = [
+        _ev(kind, t, x=x, y=350, button="left")
+        for t, kind, x in (
+            (0.0, EventType.MOUSE_DOWN, 300), (0.01, EventType.MOUSE_UP, 300),
+            (0.02, EventType.MOUSE_DOWN, 5), (0.5, EventType.MOUSE_UP, 5),
+        )
+    ]
+    window._current_recording = MacroRecording(events=events)
+    before = [replace(e) for e in events]
+    window.toggle_play()
+    assert window._ghost_shield.shielded_hwnds() == (A, B)
+    deadline = threading.Event()
+    for _ in range(100):
+        if len(desk.to(A, w.WM_LBUTTONDOWN)) == 2:
+            break
+        deadline.wait(0.01)
+    window._on_emergency_stop()
+    assert not window._ghost_shield.is_active
+    app.processEvents()
+
+    assert window._current_recording.events == before  # never mutated
+    assert [lp for _m, lp in desk.to(A, w.WM_LBUTTONDOWN)] == [w.make_lparam(200, 300), w.make_lparam(-95, 300)]
+    assert [lp for _m, lp in desk.to(B, w.WM_LBUTTONDOWN)] == [w.make_lparam(100, 150)]
+    assert len(desk.to(A, w.WM_LBUTTONUP)) == 2
+
+
+def test_ghost_shield_can_be_disabled(app: QApplication, window) -> None:
+    assert AppSettings.from_dict({}).ghost_shield is True
+    window._settings = AppSettings.from_dict({"ghost_shield": False})
+    _pick(window, A, "Growtopia")
+    window._current_recording = MacroRecording(events=_click(0.0, 0.5, 0.5, hold=0.3))
+    window.toggle_play()
+    assert not window._ghost_shield.is_active
+    window.toggle_play()
+    app.processEvents()
+
+
+def test_partial_and_total_target_loss_is_reported(window, desk: FakeDesktop) -> None:
+    _pick(window, A, "Growtopia")
+    _pick(window, B, "Second", follower=True)
+    window._playing_targets = (A, B)
+    desk.close(B)
+    window._ui_on_play_inactive_targets((B,))
+    assert "still playing on 1" in window.toast_label.text()
+    assert window._playing_detail().endswith("1/2 win")
+    assert window.target_window_lbl.text() == "Growtopia"
+    desk.close(A)
+    window._ui_on_play_target_lost(player_mod.STOP_TARGET_CLOSED)
+    assert "all target windows were closed" in window.toast_label.text()
+    assert window._target_hwnd is None
+
+
+def test_pins_get_relative_coords_until_dragged(app: QApplication, window) -> None:
+    def rel() -> tuple[float | None, float | None]:
+        ev = window._current_recording.events[0]
+        return (ev.rel_x, ev.rel_y)
+
+    # Placed before any target is picked, then filled in by the pick
+    window._target_overlay.load_targets([ClickTarget(x=300, y=350)])
+    assert rel() == (None, None)
+    _pick(window, A, "Growtopia")
+    assert rel() == (0.25, 0.5)
+    _pick(window, C, "Other")  # the pin is outside C
+    assert rel() == (None, None)
+
+    # A saved relative position wins over the pin's old screen position ...
+    window._target_overlay.load_targets([ClickTarget(x=300, y=350, rel_x=0.9, rel_y=0.9)])
+    _pick(window, A, "Growtopia")
+    assert rel() == (0.9, 0.9)
+    # ... until the user drags the pin somewhere else
+    pin = window._target_overlay._pins[0]
+    start = QPointF(pin.frameGeometry().center())
+    for kind, pos, btn in (
+        (QEvent.Type.MouseButtonPress, start, Qt.MouseButton.LeftButton),
+        (QEvent.Type.MouseMove, start + QPointF(5, 5), Qt.MouseButton.NoButton),
+    ):
+        app.sendEvent(pin, QMouseEvent(kind, QPointF(5, 5), pos, btn, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+    assert pin.target.rel_x is None
+    assert rel() != (0.9, 0.9)

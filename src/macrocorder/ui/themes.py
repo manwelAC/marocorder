@@ -142,6 +142,28 @@ THEMES: dict[str, ThemePalette] = {
 THEME_ORDER = ["dark", "onyx", "blurple", "light"]
 
 
+def build_menu_stylesheet(theme: ThemePalette) -> str:
+    """QSS for right-click context menus."""
+    return f"""
+        QMenu {{
+            background-color: {theme.card_bg};
+            color: {theme.text_primary};
+            border: 1px solid {theme.border};
+            border-radius: 10px;
+            padding: 4px;
+            font-size: 12px;
+        }}
+        QMenu::item {{
+            padding: 6px 14px;
+            border-radius: 6px;
+        }}
+        QMenu::item:selected {{
+            background-color: {theme.blurple};
+            color: #FFFFFF;
+        }}
+        """
+
+
 def build_stylesheet(theme: ThemePalette) -> str:
     """Build cohesive iOS x Discord QSS stylesheet for the application."""
     return f"""

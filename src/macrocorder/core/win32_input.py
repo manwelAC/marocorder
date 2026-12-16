@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import sys
 from ctypes import wintypes
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from macrocorder.core.models import EventType, MacroEvent, PlaybackMode
@@ -76,6 +77,22 @@ MK_XBUTTON1 = 0x0020
 MK_XBUTTON2 = 0x0040
 
 GA_ROOT = 2
+GW_HWNDPREV = 3
+HWND_TOP = 0
+HWND_TOPMOST = -1
+HWND_NOTOPMOST = -2
+GWL_EXSTYLE = -20
+WS_EX_TOPMOST = 0x00000008
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_LAYERED = 0x00080000
+WS_EX_NOACTIVATE = 0x08000000
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
+DWMWA_CLOAKED = 14
 CWP_SKIPINVISIBLE = 0x0001
 CWP_SKIPDISABLED = 0x0002
 CWP_SKIPTRANSPARENT = 0x0004
@@ -226,6 +243,10 @@ if IS_WINDOWS:
     _user32.IsWindow.restype = wintypes.BOOL
     _user32.ScreenToClient.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
     _user32.ScreenToClient.restype = wintypes.BOOL
+    _user32.ClientToScreen.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
+    _user32.ClientToScreen.restype = wintypes.BOOL
+    _user32.GetClientRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+    _user32.GetClientRect.restype = wintypes.BOOL
     _user32.ChildWindowFromPointEx.argtypes = (wintypes.HWND, wintypes.POINT, wintypes.UINT)
     _user32.ChildWindowFromPointEx.restype = wintypes.HWND
     _user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
@@ -300,14 +321,6 @@ def set_window_click_through(hwnd: int, click_through: bool) -> None:
     if not IS_WINDOWS or not hwnd:
         return
     try:
-        GWL_EXSTYLE = -20
-        WS_EX_LAYERED = 0x00080000
-        WS_EX_TRANSPARENT = 0x00000020
-        SWP_NOMOVE = 0x0002
-        SWP_NOSIZE = 0x0001
-        SWP_NOZORDER = 0x0004
-        SWP_NOACTIVATE = 0x0010
-        SWP_FRAMECHANGED = 0x0020
         get_fn = getattr(_user32, "GetWindowLongPtrW", _user32.GetWindowLongW)
         set_fn = getattr(_user32, "SetWindowLongPtrW", _user32.SetWindowLongW)
         style = int(get_fn(wintypes.HWND(hwnd), GWL_EXSTYLE))
@@ -365,19 +378,23 @@ def get_window_title(hwnd: int) -> str:
         return ""
 
 
-def get_window_at_point(x: int, y: int) -> tuple[int, str] | None:
-    """Return (top-level HWND, title) of the window under physical screen point (x, y)."""
+def get_root_window_at_point(x: int, y: int) -> int | None:
+    """Return the top-level HWND under physical screen point (x, y), or None."""
     if not IS_WINDOWS:
         return None
     try:
         hwnd = _user32.WindowFromPoint(wintypes.POINT(int(x), int(y)))
         if not hwnd:
             return None
-        root = _user32.GetAncestor(hwnd, GA_ROOT) or hwnd
-        root_int = int(root)
-        return (root_int, get_window_title(root_int))
+        return int(_user32.GetAncestor(hwnd, GA_ROOT) or hwnd)
     except Exception:
         return None
+
+
+def get_window_at_point(x: int, y: int) -> tuple[int, str] | None:
+    """Return (top-level HWND, title) of the window under physical screen point (x, y)."""
+    root = get_root_window_at_point(x, y)
+    return None if root is None else (root, get_window_title(root))
 
 
 def is_window_valid(hwnd: int | None) -> bool:
@@ -429,10 +446,13 @@ class _TargetDpiContext:
         self._hwnd = int(hwnd)
         self._previous = None
 
+    def _context(self):
+        return _user32.GetWindowDpiAwarenessContext(wintypes.HWND(self._hwnd))
+
     def __enter__(self) -> "_TargetDpiContext":
         if IS_WINDOWS and _DPI_CONTEXT_FUNCS_AVAILABLE:
             try:
-                ctx = _user32.GetWindowDpiAwarenessContext(wintypes.HWND(self._hwnd))
+                ctx = self._context()
                 if ctx:
                     self._previous = _user32.SetThreadDpiAwarenessContext(ctx) or None
             except Exception:
@@ -446,6 +466,145 @@ class _TargetDpiContext:
             except Exception:
                 pass
             self._previous = None
+
+
+class _PhysicalDpiContext(_TargetDpiContext):
+    """Temporarily run this thread per-monitor DPI aware, so window APIs speak physical pixels."""
+
+    def __init__(self) -> None:
+        super().__init__(0)
+
+    def _context(self):
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2; a no-op where Windows doesn't support it
+        return ctypes.c_void_p(-4)
+
+
+ClientRect = tuple[int, int, int, int]  # (left, top, width, height), physical screen pixels
+
+
+def get_client_rect_screen(hwnd: int | None) -> ClientRect | None:
+    """Client area of `hwnd` as (left, top, width, height) in physical screen pixels.
+
+    None when the window is gone or minimized.
+    """
+    if not is_window_valid(hwnd) or is_window_minimized(hwnd):
+        return None
+    try:
+        rect = wintypes.RECT()
+        origin = wintypes.POINT(0, 0)
+        with _PhysicalDpiContext():
+            if not _user32.GetClientRect(wintypes.HWND(int(hwnd)), ctypes.byref(rect)):
+                return None
+            if not _user32.ClientToScreen(wintypes.HWND(int(hwnd)), ctypes.byref(origin)):
+                return None
+        return (int(origin.x), int(origin.y), int(rect.right - rect.left), int(rect.bottom - rect.top))
+    except Exception:
+        return None
+
+
+def is_point_in_rect(rect: ClientRect, x: int, y: int) -> bool:
+    left, top, width, height = rect
+    return left <= x < left + width and top <= y < top + height
+
+
+def normalize_to_rect(rect: ClientRect, x: int, y: int) -> tuple[float, float] | None:
+    """Screen point -> (u, v) inside `rect`, clamped to [0, 1]; None for an empty rect."""
+    left, top, width, height = rect
+    if width <= 0 or height <= 0:
+        return None
+    return (max(0.0, min(1.0, (x - left) / width)), max(0.0, min(1.0, (y - top) / height)))
+
+
+def screen_to_normalized_client(hwnd: int | None, x: int, y: int) -> tuple[float, float] | None:
+    """Physical screen point -> (u, v) in `hwnd`'s client area, clamped to [0, 1]."""
+    rect = get_client_rect_screen(hwnd)
+    return None if rect is None else normalize_to_rect(rect, x, y)
+
+
+def normalized_client_to_screen(hwnd: int | None, u: float, v: float) -> tuple[int, int] | None:
+    """(u, v) -> physical screen point, always a pixel inside `hwnd`'s current client area.
+
+    Exact inverse of screen_to_normalized_client for any point inside an unmoved window.
+    """
+    rect = get_client_rect_screen(hwnd)
+    if rect is None:
+        return None
+    left, top, width, height = rect
+    if width <= 0 or height <= 0:
+        return None
+    px = max(0, min(width - 1, int(round(u * width))))
+    py = max(0, min(height - 1, int(round(v * height))))
+    return (left + px, top + py)
+
+
+def is_window_on_screen(hwnd: int | None) -> bool:
+    """True when `hwnd` is shown on the current desktop: visible, not minimized and not cloaked.
+
+    Cloaked windows (other virtual desktops, suspended apps) still report as visible.
+    """
+    if not is_window_valid(hwnd) or is_window_minimized(hwnd):
+        return False
+    try:
+        if not _user32.IsWindowVisible(wintypes.HWND(int(hwnd))):
+            return False
+        cloaked = wintypes.DWORD(0)
+        ctypes.windll.dwmapi.DwmGetWindowAttribute(
+            wintypes.HWND(int(hwnd)), DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)
+        )
+        return cloaked.value == 0
+    except Exception:
+        return False
+
+
+def make_input_shield(hwnd: int) -> None:
+    """Style an own window as a shield: swallows mouse input, never activates, not in Alt+Tab."""
+    if not IS_WINDOWS or not hwnd:
+        return
+    try:
+        style = int(_user32.GetWindowLongW(wintypes.HWND(hwnd), GWL_EXSTYLE))
+        style |= WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+        style &= ~WS_EX_TRANSPARENT  # click-through would defeat the purpose
+        _user32.SetWindowLongW(wintypes.HWND(hwnd), GWL_EXSTYLE, style)
+    except Exception:
+        pass
+
+
+def place_window_over_client(hwnd: int, target_hwnd: int) -> bool:
+    """Cover `target_hwnd`'s client area with the own window `hwnd`, directly above it in Z-order.
+
+    Never activates either window; does nothing when already in place. Returns False when the
+    target currently has no client area on screen.
+    """
+    rect = get_client_rect_screen(target_hwnd) if is_window_on_screen(target_hwnd) else None
+    if rect is None or rect[2] <= 0 or rect[3] <= 0:
+        return False
+    own = wintypes.HWND(hwnd)
+    target = wintypes.HWND(int(target_hwnd))
+    try:
+        with _PhysicalDpiContext():
+            current = wintypes.RECT()
+            _user32.GetWindowRect(own, ctypes.byref(current))
+            left, top, width, height = rect
+            if (current.left, current.top, current.right, current.bottom) != (left, top, left + width, top + height):
+                _user32.SetWindowPos(own, None, left, top, width, height, SWP_NOZORDER | SWP_NOACTIVATE)
+
+            above = _user32.GetWindow(target, GW_HWNDPREV)
+            if above != hwnd:
+                def is_topmost(h) -> bool:
+                    return bool(_user32.GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOPMOST)
+
+                flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+                target_topmost = is_topmost(target)
+                if is_topmost(own) and not target_topmost:
+                    _user32.SetWindowPos(own, wintypes.HWND(HWND_NOTOPMOST), 0, 0, 0, 0, flags)
+                if not above:
+                    above = HWND_TOPMOST if target_topmost else HWND_TOP
+                elif not target_topmost and is_topmost(wintypes.HWND(above)):
+                    above = HWND_TOP  # right below the topmost band, without joining it
+                _user32.SetWindowPos(own, wintypes.HWND(above), 0, 0, 0, 0, flags)
+        return True
+    except Exception:
+        return False
 
 
 def resolve_child_at_point(target_hwnd: int, x: int, y: int) -> tuple[int, int, int]:
@@ -498,6 +657,18 @@ def _resolve_child_at_point(target_hwnd: int, x: int, y: int) -> tuple[int, int,
     return (hwnd, int(pt.x), int(pt.y))
 
 
+@dataclass(slots=True)
+class _BackgroundWindow:
+    """Ghost BG state of one target window."""
+
+    root: int
+    is_primary: bool
+    last_hwnd: int | None = None  # child control that received the last mouse event
+    last_client: tuple[int, int] = (0, 0)
+    held_buttons: set[str] = field(default_factory=set)
+    held_vks: set[int] = field(default_factory=set)
+
+
 class Win32InputBackend:
     """Low-level Windows input backend with stuck-key safety tracking.
 
@@ -508,17 +679,28 @@ class Win32InputBackend:
                      while a button is held (drags); otherwise they are skipped.
       * BACKGROUND - PostMessageW straight to `target_hwnd` (or the child control under
                      the point); the real cursor and foreground window are untouched.
+                     Every event is mirrored onto the `follower_hwnds` as well.
+
+    Ghost BG coordinates: an event with rel_x/rel_y is placed at that fraction of *each*
+    window's own client area. An event without them only has a screen position, which is
+    meaningless for another window, so it goes to the primary target alone and followers
+    skip it (except that a button a follower still holds is released where it last was).
+    Keys go to every window.
     """
 
-    def __init__(self, mode: PlaybackMode = PlaybackMode.STANDARD, target_hwnd: int | None = None) -> None:
+    def __init__(
+        self,
+        mode: PlaybackMode = PlaybackMode.STANDARD,
+        target_hwnd: int | None = None,
+        follower_hwnds: tuple[int, ...] = (),
+    ) -> None:
         self._held_buttons: set[str] = set()
         self._held_vks: set[int] = set()
         self._mode = PlaybackMode.STANDARD
         self._target_hwnd: int | None = None
         self._snap_saved_pos: tuple[int, int] | None = None
-        self._bg_last_hwnd: int | None = None
-        self._bg_last_client: tuple[int, int] = (0, 0)
-        self.configure(mode, target_hwnd)
+        self._bg_windows: dict[int, _BackgroundWindow] = {}  # primary first, then followers
+        self.configure(mode, target_hwnd, follower_hwnds)
 
     @property
     def mode(self) -> PlaybackMode:
@@ -528,13 +710,21 @@ class Win32InputBackend:
     def target_hwnd(self) -> int | None:
         return self._target_hwnd
 
-    def configure(self, mode: PlaybackMode, target_hwnd: int | None = None) -> None:
-        """Select the dispatch mode (and background target window) for the next playback."""
+    def configure(
+        self,
+        mode: PlaybackMode,
+        target_hwnd: int | None = None,
+        follower_hwnds: tuple[int, ...] = (),
+    ) -> None:
+        """Select the dispatch mode (and background target windows) for the next playback."""
         self._mode = PlaybackMode(mode)
         self._target_hwnd = int(target_hwnd) if target_hwnd else None
         self._snap_saved_pos = None
-        self._bg_last_hwnd = None
-        self._bg_last_client = (0, 0)
+        self._bg_windows = {}
+        for hwnd in (target_hwnd, *follower_hwnds):
+            if hwnd and int(hwnd) not in self._bg_windows:
+                root = int(hwnd)
+                self._bg_windows[root] = _BackgroundWindow(root, is_primary=root == self._target_hwnd)
 
     def _send(self, *inputs: INPUT) -> None:
         if not IS_WINDOWS or not inputs:
@@ -707,73 +897,102 @@ class Win32InputBackend:
                 self._send_key(event, down=False)
 
     # --- Background (PostMessageW) helpers ----------------------------------
-    def _post(self, hwnd: int | None, msg: int, wparam: int, lparam: int) -> None:
+    def _post(self, win: _BackgroundWindow, hwnd: int, msg: int, wparam: int, lparam: int) -> None:
         if not IS_WINDOWS or not hwnd:
             return
         # Coordinates in lParam were already converted into the target's DPI space
         # (physical_to_target_screen_point + ScreenToClient under _TargetDpiContext). Post
         # under that same context too, so the sending thread's awareness matches the
         # target's and no further DPI virtualization can be applied to WM_MOUSE* points.
-        with _TargetDpiContext(self._target_hwnd or hwnd):
+        with _TargetDpiContext(win.root):
             _user32.PostMessageW(wintypes.HWND(hwnd), msg, wparam, lparam)
 
-    def _bg_mk_state(self) -> int:
+    @staticmethod
+    def _bg_mk_state(win: _BackgroundWindow) -> int:
         state = 0
-        for btn in self._held_buttons:
+        for btn in win.held_buttons:
             info = _BUTTON_MESSAGES.get(btn)
             if info is not None:
                 state |= info[2]
         return state
 
-    def _bg_locate(self, event: MacroEvent) -> tuple[int, int, int] | None:
-        """Resolve (hwnd, client_x, client_y) for an event inside the target window."""
-        if not self._target_hwnd:
-            return None
-        if event.x is None or event.y is None:
-            if self._bg_last_hwnd is None:
-                return (self._target_hwnd, 0, 0)
-            return (self._bg_last_hwnd, *self._bg_last_client)
-        hwnd, cx, cy = resolve_child_at_point(self._target_hwnd, event.x, event.y)
-        self._bg_last_hwnd = hwnd
-        self._bg_last_client = (cx, cy)
+    @staticmethod
+    def _has_position(event: MacroEvent) -> bool:
+        return (event.x is not None and event.y is not None) or (
+            event.rel_x is not None and event.rel_y is not None
+        )
+
+    @staticmethod
+    def _bg_screen_point(
+        win: _BackgroundWindow, event: MacroEvent, offset: tuple[int, int]
+    ) -> tuple[int, int] | None:
+        """Physical screen point of `event` for this window, or None when it has none."""
+        if event.rel_x is not None and event.rel_y is not None:
+            point = normalized_client_to_screen(win.root, event.rel_x, event.rel_y)
+        elif win.is_primary and event.x is not None and event.y is not None:
+            point = (event.x, event.y)
+        else:
+            point = None
+        return None if point is None else (point[0] + offset[0], point[1] + offset[1])
+
+    @staticmethod
+    def _bg_locate(win: _BackgroundWindow, point: tuple[int, int]) -> tuple[int, int, int]:
+        """Resolve (hwnd, client_x, client_y) under `point` and remember it as the last position."""
+        hwnd, cx, cy = resolve_child_at_point(win.root, *point)
+        win.last_hwnd = hwnd
+        win.last_client = (cx, cy)
         return (hwnd, cx, cy)
 
-    def _bg_button(self, event: MacroEvent, down: bool) -> None:
-        loc = self._bg_locate(event)
-        if loc is None:
-            return
-        hwnd, cx, cy = loc
+    @staticmethod
+    def _bg_last_location(win: _BackgroundWindow) -> tuple[int, int, int]:
+        return (win.last_hwnd or win.root, *win.last_client)
+
+    def _bg_button(
+        self, win: _BackgroundWindow, event: MacroEvent, down: bool, offset: tuple[int, int]
+    ) -> None:
         btn = (event.button or "left").lower()
         if btn not in _BUTTON_MESSAGES:
             btn = "left"
+        releasing_held = not down and btn in win.held_buttons
+        if not down and not releasing_held and not win.is_primary:
+            return  # this follower never got the matching press
+        point = self._bg_screen_point(win, event, offset)
+        if point is not None:
+            hwnd, cx, cy = self._bg_locate(win, point)
+        elif releasing_held or not self._has_position(event):
+            hwnd, cx, cy = self._bg_last_location(win)
+        else:
+            return
         down_msg, up_msg, _mk_flag, xbutton = _BUTTON_MESSAGES[btn]
         lparam = make_lparam(cx, cy)
 
         # Hover first (state before the transition) so the control sees the pointer arrive
-        self._post(hwnd, WM_MOUSEMOVE, self._bg_mk_state(), lparam)
+        self._post(win, hwnd, WM_MOUSEMOVE, self._bg_mk_state(win), lparam)
         if down:
-            self._held_buttons.add(btn)
+            win.held_buttons.add(btn)
         else:
-            self._held_buttons.discard(btn)
+            win.held_buttons.discard(btn)
         # Button message wParam carries the state *after* the transition (+ XBUTTON id)
-        self._post(hwnd, down_msg if down else up_msg, self._bg_mk_state() | (xbutton << 16), lparam)
+        self._post(win, hwnd, down_msg if down else up_msg, self._bg_mk_state(win) | (xbutton << 16), lparam)
 
-    def _bg_scroll(self, event: MacroEvent) -> None:
-        loc = self._bg_locate(event)
-        if loc is None:
+    def _bg_scroll(self, win: _BackgroundWindow, event: MacroEvent, offset: tuple[int, int]) -> None:
+        point = self._bg_screen_point(win, event, offset)
+        if point is not None:
+            hwnd = self._bg_locate(win, point)[0]
+        elif not self._has_position(event):
+            hwnd = self._bg_last_location(win)[0]
+            point = (0, 0)
+        else:
             return
-        hwnd = loc[0]
         # Wheel messages carry *screen* coordinates (in the target's DPI space) in lParam
-        sx = event.x if event.x is not None else 0
-        sy = event.y if event.y is not None else 0
-        lparam = make_lparam(*physical_to_target_screen_point(self._target_hwnd or hwnd, sx, sy))
-        state = self._bg_mk_state()
+        lparam = make_lparam(*physical_to_target_screen_point(win.root, *point))
+        state = self._bg_mk_state(win)
         if event.dy:
             delta = _clamp_int16(int(event.dy) * WHEEL_DELTA) & 0xFFFF
-            self._post(hwnd, WM_MOUSEWHEEL, (delta << 16) | state, lparam)
+            self._post(win, hwnd, WM_MOUSEWHEEL, (delta << 16) | state, lparam)
         if event.dx:
             delta = _clamp_int16(int(event.dx) * WHEEL_DELTA) & 0xFFFF
-            self._post(hwnd, WM_MOUSEHWHEEL, (delta << 16) | state, lparam)
+            self._post(win, hwnd, WM_MOUSEHWHEEL, (delta << 16) | state, lparam)
 
     def _bg_key_lparam(self, vk: int, down: bool) -> int:
         scan = (int(_user32.MapVirtualKeyW(vk, MAPVK_VK_TO_VSC)) & 0xFF) if IS_WINDOWS else 0
@@ -784,42 +1003,53 @@ class Win32InputBackend:
             lparam |= (1 << 30) | (1 << 31)  # previous-state + transition bits
         return lparam
 
-    def _bg_key(self, event: MacroEvent, down: bool) -> None:
-        if not self._target_hwnd:
-            return
-        hwnd = self._bg_last_hwnd or self._target_hwnd
+    def _bg_key(self, win: _BackgroundWindow, event: MacroEvent, down: bool) -> None:
+        hwnd = win.last_hwnd or win.root
         vk = self._resolve_vk(event)
         if vk is not None:
-            self._post(hwnd, WM_KEYDOWN if down else WM_KEYUP, vk, self._bg_key_lparam(vk, down))
+            self._post(win, hwnd, WM_KEYDOWN if down else WM_KEYUP, vk, self._bg_key_lparam(vk, down))
             if down:
-                self._held_vks.add(vk)
+                win.held_vks.add(vk)
             else:
-                self._held_vks.discard(vk)
+                win.held_vks.discard(vk)
         elif down and event.char and len(event.char) == 1:
-            self._post(hwnd, WM_CHAR, ord(event.char), 1)
+            self._post(win, hwnd, WM_CHAR, ord(event.char), 1)
 
-    def _dispatch_background(self, event: MacroEvent) -> None:
+    def dispatch_to(self, hwnd: int, event: MacroEvent, offset: tuple[int, int] = (0, 0)) -> None:
+        """Ghost BG: post `event` to one configured window, shifted by `offset` pixels.
+
+        With several windows, closed / minimized ones are skipped (after releasing whatever
+        they still hold). A lone target is posted to unconditionally: the player already
+        stops playback when it is lost.
+        """
+        win = self._bg_windows.get(int(hwnd))
+        if win is None:
+            return
+        if len(self._bg_windows) > 1 and (not is_window_valid(win.root) or is_window_minimized(win.root)):
+            self._release_background_window(win)
+            return
         match event.event_type:
             case EventType.MOUSE_MOVE:
-                if event.x is not None and event.y is not None:
-                    loc = self._bg_locate(event)
-                    if loc is not None:
-                        self._post(loc[0], WM_MOUSEMOVE, self._bg_mk_state(), make_lparam(loc[1], loc[2]))
+                point = self._bg_screen_point(win, event, offset)
+                if point is not None:
+                    child, cx, cy = self._bg_locate(win, point)
+                    self._post(win, child, WM_MOUSEMOVE, self._bg_mk_state(win), make_lparam(cx, cy))
             case EventType.MOUSE_DOWN:
-                self._bg_button(event, down=True)
+                self._bg_button(win, event, True, offset)
             case EventType.MOUSE_UP:
-                self._bg_button(event, down=False)
+                self._bg_button(win, event, False, offset)
             case EventType.MOUSE_SCROLL:
-                self._bg_scroll(event)
+                self._bg_scroll(win, event, offset)
             case EventType.KEY_DOWN:
-                self._bg_key(event, down=True)
+                self._bg_key(win, event, down=True)
             case EventType.KEY_UP:
-                self._bg_key(event, down=False)
+                self._bg_key(win, event, down=False)
 
     # --- InputBackend API ----------------------------------------------------
     def dispatch(self, event: MacroEvent) -> None:
         if self._mode == PlaybackMode.BACKGROUND:
-            self._dispatch_background(event)
+            for hwnd in self._bg_windows:
+                self.dispatch_to(hwnd, event)
             return
         if self._mode == PlaybackMode.SNAP_BACK:
             self._dispatch_snap_back(event)
@@ -845,26 +1075,29 @@ class Win32InputBackend:
             case EventType.KEY_UP:
                 self._send_key(event, down=False)
 
-    def _release_all_background(self) -> None:
-        hwnd = self._bg_last_hwnd or self._target_hwnd
-        lparam = make_lparam(*self._bg_last_client)
-        for btn in list(self._held_buttons):
-            self._held_buttons.discard(btn)
+    def _release_background_window(self, win: _BackgroundWindow) -> None:
+        hwnd, cx, cy = self._bg_last_location(win)
+        lparam = make_lparam(cx, cy)
+        for btn in list(win.held_buttons):
+            win.held_buttons.discard(btn)
             info = _BUTTON_MESSAGES.get(btn)
             if info is None:
                 continue
             try:
-                self._post(hwnd, info[1], self._bg_mk_state() | (info[3] << 16), lparam)
+                self._post(win, hwnd, info[1], self._bg_mk_state(win) | (info[3] << 16), lparam)
             except Exception:
                 pass
-        self._held_buttons.clear()
 
-        for vk in list(self._held_vks):
+        for vk in list(win.held_vks):
             try:
-                self._post(hwnd, WM_KEYUP, vk, self._bg_key_lparam(vk, down=False))
+                self._post(win, hwnd, WM_KEYUP, vk, self._bg_key_lparam(vk, down=False))
             except Exception:
                 pass
-        self._held_vks.clear()
+        win.held_vks.clear()
+
+    def _release_all_background(self) -> None:
+        for win in self._bg_windows.values():
+            self._release_background_window(win)
 
     def release_all_held(self) -> None:
         """Ensure no mouse buttons or keyboard keys remain stuck after stop/abort."""
