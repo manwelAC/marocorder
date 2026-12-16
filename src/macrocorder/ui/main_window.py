@@ -70,10 +70,12 @@ from macrocorder.core.win32_input import (
     is_window_valid,
     list_app_windows,
     normalize_to_rect,
+    warning_beep,
 )
 from macrocorder.ui import icons
 from macrocorder.ui.floating_hud import FloatingHUD
 from macrocorder.ui.ghost_shield import GhostShieldController
+from macrocorder.ui.notice_popup import NoticePopup
 from macrocorder.ui.settings_panel import SettingsPanel
 from macrocorder.ui.target_overlay import TargetOverlayController
 from macrocorder.ui.targets_panel import TargetsPanel
@@ -102,6 +104,7 @@ PLAYBACK_MODE_BADGES = ["OS SendInput Cursor", "Background PostMessage", "Instan
 PLAYBACK_MODE_HEADERS = ["STANDARD CURSOR MODE", "TARGET WINDOW", "SNAP-BACK CURSOR MODE"]
 MODE_WELL_HEIGHT = 53  # header line + hint or button row; the same in every mode
 NO_TARGET_TEXT = "No window selected"
+STORE_APP_HOST_EXE = "applicationframehost.exe"  # owns the windows of many different Store apps
 HOTKEYS_OFF_TEXT = "Hotkeys are off while Follow Host is on — turn it off in Virtual Win"
 HOTKEYS_OFF_TOAST_SEC = 3.5  # holding a key repeats it: at most one toast per toast duration
 PLAYBACK_MODE_HINTS = [
@@ -215,6 +218,8 @@ class MacrocorderWindow(QWidget):
         # Ghost BG target window (HWNDs are per-session, so never persisted)
         self._target_hwnd: int | None = None
         self._target_title = ""
+        self._target_exe = ""  # program of the last target the user chose, see _window_exe_name()
+        self._target_unconfirmed = False  # auto-picked: needs one more press before anything is clicked
         self._follower_hwnds: list[int] = []  # extra windows mirroring the target
         self._follower_titles: dict[int, str] = {}
         self._playing_targets: tuple[int, ...] = ()  # windows of the current Ghost BG playback
@@ -260,6 +265,7 @@ class MacrocorderWindow(QWidget):
         self._hud = FloatingHUD()
         self._hud.stop_requested.connect(self._on_emergency_stop)
         self._hud.expand_requested.connect(self._restore_from_hud)
+        self._notice_popup: NoticePopup | None = None
 
         # Multi-target on-screen draggable numbered pins (1 -> 2 -> 3 ...)
         self._event_to_target_idx: list[int] = []
@@ -798,6 +804,8 @@ class MacrocorderWindow(QWidget):
         self.library_panel.apply_theme(theme)
         self.settings_panel.apply_theme(theme)
         self._hud.apply_theme(theme)
+        if self._notice_popup is not None:
+            self._notice_popup.apply_theme(theme)
         self._target_overlay.apply_theme(theme)
 
         for seg in (self.theme_segment, self.speed_segment, self.loop_segment, self.right_tabs, self.mode_segment):
@@ -1134,11 +1142,26 @@ class MacrocorderWindow(QWidget):
             return
         self._set_target(hwnd, title)
 
-    def _set_target(self, hwnd: int, title: str) -> None:
+    @staticmethod
+    def _window_exe_name(hwnd: int) -> str:
+        """Lower-case .exe name that tells programs apart, or "" when it is unknown."""
+        name = os.path.basename(get_window_exe_path(hwnd) or "").lower()
+        return "" if name == STORE_APP_HOST_EXE else name
+
+    def _remember_target_exe(self) -> None:
+        self._target_unconfirmed = False
+        self._target_exe = self._window_exe_name(self._target_hwnd)
+        self._current_recording.target_exe = self._target_exe
+
+    def _set_target(self, hwnd: int, title: str, confirmed: bool = True) -> None:
         if hwnd != self._target_hwnd:
             self._follower_hwnds = []
         self._target_hwnd = hwnd
         self._target_title = title
+        if confirmed:
+            self._remember_target_exe()
+        else:
+            self._target_unconfirmed = True
         self._update_target_window_label()
         self._target_overlay.align_to_window(hwnd)
         if self._virtual_dialog is not None:
@@ -1323,6 +1346,10 @@ class MacrocorderWindow(QWidget):
                 self._show_toast("Host started playing: ignored during own playback")
                 return
             self._player.stop()
+        if not is_window_valid(self._target_hwnd) or self._target_unconfirmed:
+            # A follower never guesses: no auto-pick, and nothing goes to an unconfirmed one
+            self._show_toast("Host started playing: no target picked — click Pick Window")
+            return
         if not self._ghost_target_ready():
             return
         recording, skipped = to_follower_recording(command.recording)
@@ -1370,7 +1397,7 @@ class MacrocorderWindow(QWidget):
         now = time.monotonic()
         if now - self._hotkeys_off_toast_at >= HOTKEYS_OFF_TOAST_SEC:
             self._hotkeys_off_toast_at = now
-            self._show_toast(HOTKEYS_OFF_TEXT)
+            self._alert(HOTKEYS_OFF_TEXT)
         return False
 
     # --- Window-relative coordinates ---------------------------------------
@@ -1406,7 +1433,10 @@ class MacrocorderWindow(QWidget):
                 rel_x, rel_y = self._target_relative(tgt.x, tgt.y)
                 tgt = replace(tgt, rel_x=rel_x, rel_y=rel_y)
             targets.append(tgt)
-        return targets_to_recording(targets, name=name)
+        recording = targets_to_recording(targets, name=name)
+        # Positions relative to an unconfirmed window say nothing about the remembered program
+        recording.target_exe = "" if self._target_unconfirmed else self._target_exe
+        return recording
 
     def _on_jitter_toggled(self, _checked: bool) -> None:
         self._sync_jitter_ui()
@@ -1435,6 +1465,8 @@ class MacrocorderWindow(QWidget):
             for event in rec.events[self._live_handled_count :]:
                 if event.rel_x is None:
                     self._add_relative_coords(event)
+            if is_window_valid(self._target_hwnd) and not self._target_unconfirmed:
+                rec.target_exe = self._target_exe
             self._current_recording = rec
             self.timeline_panel.set_recording(rec)
             self._refresh_metrics()
@@ -1496,21 +1528,32 @@ class MacrocorderWindow(QWidget):
     def _ghost_target_ready(self) -> bool:
         """True when the Ghost BG window can be played on; otherwise tells the user why not.
 
-        Without a usable target, the window under Target Pin #1 becomes the target.
+        Without a usable target, the window under Target Pin #1 becomes the target. It can be the
+        wrong one, so playing on it right away needs the program that was targeted before;
+        otherwise the user has to see which window it is and press play once more.
         """
-        if not is_window_valid(self._target_hwnd) and not self._target_window_under_first_pin():
+        if is_window_valid(self._target_hwnd):
+            if self._target_unconfirmed:
+                self._remember_target_exe()  # this is that second press
+        elif self._target_window_under_first_pin():
+            if self._target_unconfirmed:
+                title = _truncate(self._target_title or "untitled window", 36)
+                self._alert(f"Ghost target: {title} — press Play again to start")
+                return False
+        else:
             had_target = self._target_hwnd is not None
             self._target_hwnd = None
+            self._target_unconfirmed = False
             self._follower_hwnds = []
             self._update_target_window_label()
-            self._show_toast(
+            self._alert(
                 "Ghost BG target window was closed — pick it again"
                 if had_target
                 else "Ghost BG needs a target window — click Pick Window"
             )
             return False
         if is_window_minimized(self._target_hwnd):
-            self._show_toast("Ghost BG target is minimized — restore it, then play")
+            self._alert("Ghost BG target is minimized — restore it, then play")
             return False
         self._update_target_window_label()  # drops followers closed in the meantime
         return True
@@ -1523,7 +1566,8 @@ class MacrocorderWindow(QWidget):
         hwnd = find_window_at_point_excluding(targets[0].x, targets[0].y, self._is_own_window)
         if hwnd is None:
             return False
-        self._set_target(hwnd, get_window_title(hwnd))
+        same_program = bool(self._target_exe) and self._window_exe_name(hwnd) == self._target_exe
+        self._set_target(hwnd, get_window_title(hwnd), confirmed=same_program)
         return True
 
     def _start_playback(self, recording: MacroRecording, cfg: PlaybackConfig, from_host: bool = False) -> bool:
@@ -1858,6 +1902,8 @@ class MacrocorderWindow(QWidget):
     def _load_macro_file(self, path: Path) -> None:
         try:
             rec = self._storage.load(path)
+            if not is_window_valid(self._target_hwnd) or self._target_unconfirmed:
+                self._target_exe = rec.target_exe.lower()  # before the pins are compiled
             self._current_recording = rec
             if rec.targets:
                 self.targets_panel.name_input.setText(rec.name)
@@ -1952,6 +1998,17 @@ class MacrocorderWindow(QWidget):
         self.toast_label.setText(message)
         QTimer.singleShot(3500, lambda: self.toast_label.setText("") if self.toast_label.text() == message else None)
 
+    def _alert(self, message: str) -> None:
+        """Toast for something the user must notice even when the main window is out of sight."""
+        self._show_toast(message)
+        warning_beep()
+        if self._hud.isVisible():
+            self._hud.show_notice(message)
+        elif not self.isVisible() or self.isMinimized():
+            if self._notice_popup is None:
+                self._notice_popup = NoticePopup(self._theme)
+            self._notice_popup.show_text(message)
+
     def _toggle_always_on_top(self) -> None:
         self._always_on_top = not self._always_on_top
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self._always_on_top)
@@ -2017,6 +2074,9 @@ class MacrocorderWindow(QWidget):
             self._hotkeys.stop()
         self._ghost_shield.stop()
         self._hud.dismiss()
+        if self._notice_popup is not None:
+            self._notice_popup.hide()
+            self._notice_popup.deleteLater()
         self._target_overlay.dismiss_all()
         if self._window_picker is not None:
             self._window_picker.hide()

@@ -96,6 +96,10 @@ SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
 DWMWA_CLOAKED = 14
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
+MB_ICONWARNING = 0x30
+# Desktop and taskbars: never a Ghost BG target
+SHELL_WINDOW_CLASSES = frozenset({"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"})
 CWP_SKIPINVISIBLE = 0x0001
 CWP_SKIPDISABLED = 0x0002
 CWP_SKIPTRANSPARENT = 0x0004
@@ -242,6 +246,10 @@ if IS_WINDOWS:
     _user32.GetWindowTextLengthW.restype = ctypes.c_int
     _user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
     _user32.GetWindowTextW.restype = ctypes.c_int
+    _user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+    _user32.GetClassNameW.restype = ctypes.c_int
+    _user32.MessageBeep.argtypes = (wintypes.UINT,)
+    _user32.MessageBeep.restype = wintypes.BOOL
     _user32.IsWindow.argtypes = (wintypes.HWND,)
     _user32.IsWindow.restype = wintypes.BOOL
     _user32.ScreenToClient.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
@@ -439,6 +447,27 @@ def get_window_title(hwnd: int) -> str:
         return ""
 
 
+def get_window_class(hwnd: int) -> str:
+    """Return a window's class name (GetClassNameW), or an empty string."""
+    if not IS_WINDOWS or not hwnd:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(257)
+        _user32.GetClassNameW(wintypes.HWND(hwnd), buf, len(buf))
+        return buf.value
+    except Exception:
+        return ""
+
+
+def warning_beep() -> None:
+    """Play the system warning sound without waiting for it."""
+    if IS_WINDOWS:
+        try:
+            _user32.MessageBeep(MB_ICONWARNING)
+        except Exception:
+            pass
+
+
 def get_root_window_at_point(x: int, y: int) -> int | None:
     """Return the top-level HWND under physical screen point (x, y), or None."""
     if not IS_WINDOWS:
@@ -535,26 +564,30 @@ def list_app_windows() -> list[int]:
 
 
 def find_window_at_point_excluding(x: int, y: int, is_excluded: Callable[[int], bool]) -> int | None:
-    """Topmost app window whose rectangle contains physical screen point (x, y), or None.
+    """Topmost app window whose client area contains physical screen point (x, y), or None.
 
     Looks below the windows for which `is_excluded(hwnd)` is True and below click-through
-    overlays, which WindowFromPoint cannot do for pins that take mouse input themselves.
+    overlays, which WindowFromPoint cannot do for pins that take mouse input themselves. A point
+    on a window's title bar or visible border finds nothing: not the window hidden behind it.
     """
     for hwnd in list_app_windows():
+        client = get_client_rect_screen(hwnd)
+        if client is None:
+            continue  # just closed or minimized
+        in_client = is_point_in_rect(client, x, y)
+        if not in_client:
+            frame = get_visible_frame(hwnd)
+            if frame is None or not is_point_in_rect(frame, x, y):
+                continue
         try:
-            rect = wintypes.RECT()
-            with _PhysicalDpiContext():
-                if not _user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
-                    continue
-            if not (rect.left <= x < rect.right and rect.top <= y < rect.bottom):
-                continue
             style = int(_user32.GetWindowLongW(wintypes.HWND(hwnd), GWL_EXSTYLE))
-            if style & WS_EX_LAYERED and style & WS_EX_TRANSPARENT:
-                continue
         except Exception:
-            continue  # e.g. a window that just closed
-        if not is_excluded(hwnd):
-            return hwnd
+            continue
+        if style & WS_EX_LAYERED and style & WS_EX_TRANSPARENT:
+            continue
+        if get_window_class(hwnd) in SHELL_WINDOW_CLASSES or is_excluded(hwnd):
+            continue
+        return hwnd if in_client else None
     return None
 
 
@@ -626,6 +659,20 @@ def get_client_rect_screen(hwnd: int | None) -> ClientRect | None:
             if not _user32.ClientToScreen(wintypes.HWND(int(hwnd)), ctypes.byref(origin)):
                 return None
         return (int(origin.x), int(origin.y), int(rect.right - rect.left), int(rect.bottom - rect.top))
+    except Exception:
+        return None
+
+
+def get_visible_frame(hwnd: int) -> ClientRect | None:
+    """Window rectangle in physical pixels without the invisible resize border around it."""
+    try:
+        rect = wintypes.RECT()
+        failed = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+            wintypes.HWND(hwnd), DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), ctypes.sizeof(rect)
+        )
+        if failed:
+            return None
+        return (int(rect.left), int(rect.top), int(rect.right - rect.left), int(rect.bottom - rect.top))
     except Exception:
         return None
 

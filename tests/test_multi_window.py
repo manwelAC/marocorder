@@ -35,6 +35,7 @@ from macrocorder.core.models import (  # noqa: E402
     targets_to_recording,
 )
 from macrocorder.core.settings import AppSettings  # noqa: E402
+from macrocorder.core.virtual_windows import SyncCommand  # noqa: E402
 from macrocorder.ui import ghost_shield as gs  # noqa: E402
 from macrocorder.ui import main_window as mw  # noqa: E402
 
@@ -778,29 +779,135 @@ def test_pins_get_relative_coords_until_dragged(app: QApplication, window) -> No
 # ---------------------------------------------------------------------------
 # Auto-target: the window under Target Pin #1
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("start", ["toggle_play", "_on_hotkey_play"])
-@pytest.mark.parametrize("closed_target", [False, True])
-def test_play_targets_the_window_under_pin_1(app: QApplication, window, monkeypatch, start, closed_target) -> None:
-    asked = []
+@pytest.fixture
+def pin_window(window, monkeypatch):
+    """`window` with two pins over A, no target, and alerts / finder calls recorded."""
+    window.asked, window.beeps, window.exes = [], [], {A: r"C:\G\Game.exe", B: r"C:\G\Other.exe"}
 
     def find(x, y, is_excluded):
-        asked.append((x, y, is_excluded))
-        return A
+        window.asked.append((x, y, is_excluded))
+        return window.under_pin
 
+    window.under_pin = A
     monkeypatch.setattr(mw, "find_window_at_point_excluding", find)
-    if closed_target:
-        window._target_hwnd = 0x9999  # no longer exists
+    monkeypatch.setattr(mw, "get_window_exe_path", lambda h: window.exes.get(h))
+    monkeypatch.setattr(mw, "warning_beep", lambda: window.beeps.append(1))
     window._target_overlay.load_targets([ClickTarget(x=300, y=350), ClickTarget(x=500, y=350)])
-    getattr(window, start)()
-    assert asked == [(300, 350, window._is_own_window)]
-    assert window._player.is_playing and window._playing_config.target_hwnd == A
-    assert window._target_hwnd == A and window.target_window_lbl.text() == "Win1000"
-    assert window.toast_label.text() == "Ghost target: Win1000"
-    assert [(e.rel_x, e.rel_y) for e in window._current_recording.events[::2]] == [(0.25, 0.5), (0.5, 0.5)]
+    yield window
     window._on_emergency_stop()
-    window.toggle_play()  # the target is kept
-    assert len(asked) == 1
-    window._on_emergency_stop()
+
+
+@pytest.mark.parametrize("start", ["toggle_play", "_on_hotkey_play"])
+def test_unknown_window_under_pin_1_needs_a_second_press(pin_window, desk: FakeDesktop, start) -> None:
+    win = pin_window
+    getattr(win, start)()
+    assert win.asked == [(300, 350, win._is_own_window)]
+    assert not win._player.is_playing and desk.posts == [] and win.beeps == [1]
+    assert win._target_hwnd == A and win.target_window_lbl.text() == "Win1000"
+    assert win.toast_label.text() == "Ghost target: Win1000 — press Play again to start"
+    assert [(e.rel_x, e.rel_y) for e in win._current_recording.events[::2]] == [(0.25, 0.5), (0.5, 0.5)]
+    assert win._target_exe == win._compile_targets("x").target_exe == ""  # not confirmed yet
+
+    getattr(win, start)()
+    assert win._player.is_playing and win._playing_config.target_hwnd == A
+    assert len(win.asked) == len(win.beeps) == 1
+    assert win._current_recording.target_exe == win._compile_targets("x").target_exe == "game.exe"
+
+
+def test_window_of_the_remembered_program_starts_right_away(pin_window, desk: FakeDesktop) -> None:
+    win = pin_window
+    _pick(win, C, "Game")
+    win.exes[C] = win.exes[A]
+    _pick(win, C, "Game")
+    desk.close(C)  # the game was restarted: new window, same program
+    win.toggle_play()
+    assert win._player.is_playing and win._playing_config.target_hwnd == A and win.beeps == []
+    assert win.toast_label.text() == "Ghost target: Win1000"
+    win._on_emergency_stop()
+
+    # Another program under the pin, twice: an ignored suggestion is not remembered
+    desk.close(A)
+    win.under_pin = B
+    for _ in range(2):
+        win.toggle_play()
+        assert win._target_hwnd == B and not win._player.is_playing and win._target_exe == "game.exe"
+        rect = desk.rects.pop(B)
+        assert win._compile_targets("x").target_exe == ""
+        desk.rects[B] = rect
+        win._target_hwnd = None
+
+
+@pytest.mark.parametrize("path", [None, r"C:\Windows\System32\ApplicationFrameHost.exe"])
+def test_unreadable_or_shared_programs_never_match(pin_window, desk: FakeDesktop, path) -> None:
+    win = pin_window
+    win.exes[A] = win.exes[C] = path
+    _pick(win, C, "Picked")
+    desk.close(C)
+    win.toggle_play()
+    assert win._target_hwnd == A and not win._player.is_playing
+
+
+def test_saved_macro_knows_its_program(pin_window, desk: FakeDesktop, tmp_path: Path) -> None:
+    win = pin_window
+    _pick(win, A, "Game")
+    win._save_targets_layout("pins")
+    path = tmp_path / "macros" / "pins.json"
+    assert win._storage.load(path).target_exe == "game.exe"
+    assert "target_exe" not in MacroRecording().to_dict()
+
+    for exe, starts in (("game.exe", True), ("", False), ("other.exe", False)):
+        rec = win._storage.load(path)
+        rec.target_exe = exe
+        win._storage.save(rec, path)
+        win._target_hwnd, win._target_exe = None, "game.exe"  # the loaded macro decides, not the last pick
+        win._load_macro_file(path)
+        win.toggle_play()
+        assert win._player.is_playing is starts, exe
+        win._on_emergency_stop()
+
+
+def test_host_playback_never_auto_picks(pin_window) -> None:
+    win = pin_window
+    command = SyncCommand("id", MacroRecording(events=_click(0.0, 0.5, 0.5, hold=5.0)), PlaybackConfig())
+    win._play_from_host(command)
+    assert win.asked == [] and win._target_hwnd is None and not win._player.is_playing
+    assert "no target picked" in win.toast_label.text()
+    win.toggle_play()  # suggested, but not confirmed
+    win._play_from_host(command)
+    assert win._target_hwnd == A and not win._player.is_playing and "no target picked" in win.toast_label.text()
+    _pick(win, A, "Game")
+    win._play_from_host(command)
+    assert win._player.is_playing
+
+
+def test_alert_reaches_the_user_when_the_window_is_hidden(app: QApplication, pin_window) -> None:
+    win = pin_window
+    win._alert("shown in the main window")
+    assert win._notice_popup is None and win.beeps == [1]
+
+    win.showMinimized()
+    win.toggle_play()
+    popup = win._notice_popup
+    assert popup.isVisible() and popup.label.text() == win.toast_label.text()
+    assert popup._timer.isActive() and popup._timer.interval() == 2500
+    flags = popup.windowFlags()
+    for flag in ("WindowStaysOnTopHint", "WindowDoesNotAcceptFocus", "WindowTransparentForInput"):
+        assert flags & getattr(Qt.WindowType, flag)
+    assert popup.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+    popup.hide()
+
+    hud = win._hud
+    hud.show_playing("Loop 1", "1×")
+    center = hud.geometry().center()
+    win._set_follow_host(True)
+    win._on_hotkey_play()
+    assert not popup.isVisible() and hud.notice_lbl.text() == mw.HOTKEYS_OFF_TEXT
+    assert hud.notice_lbl.isVisible() and not hud.status_lbl.isVisible()
+    assert hud.notice_lbl.width() >= hud.notice_lbl.sizeHint().width()
+    assert abs(hud.geometry().center().x() - center.x()) <= 1
+    hud._notice_timer.timeout.emit()
+    assert hud.status_lbl.isVisible() and not hud.notice_lbl.isVisible() and hud.width() == hud.PILL_WIDTH
+    win._set_follow_host(False)
 
 
 def test_play_without_a_window_under_pin_1_or_without_pins(window, monkeypatch) -> None:
@@ -824,29 +931,28 @@ def test_auto_target_skips_own_windows(window, monkeypatch) -> None:
     )
     window._target_overlay.load_targets([ClickTarget(x=1100, y=300)])
     window.toggle_play()
-    assert window._target_hwnd == B and window._player.is_playing
+    assert window._target_hwnd == B
     window._on_emergency_stop()
 
 
 def test_find_window_at_point_excluding(desk: FakeDesktop, monkeypatch) -> None:
-    overlay, gone = 0x4000, 0x5000
-    desk.rects = {overlay: (0, 0, 3000, 3000), A: (100, 50, 800, 600), B: (-500, 0, 2000, 1000)}
+    overlay, gone, shell = 0x4000, 0x5000, 0x6000
+    desk.rects = {overlay: (0, 0, 3000, 3000), shell: (0, 0, 3000, 3000), A: (100, 50, 800, 600), B: (-500, 0, 2000, 1000)}
+    frames = {A: (99, 20, 802, 631)}  # title bar and 1 px border; the invisible border is not in it
+    classes = {shell: "Progman"}
     styles = {overlay: w.WS_EX_LAYERED | w.WS_EX_TRANSPARENT}
-
-    def window_rect(h, ref):
-        if _int_handle(h) not in desk.rects:
-            return 0
-        left, top, width, height = desk.rects[_int_handle(h)]
-        ref._obj.left, ref._obj.top, ref._obj.right, ref._obj.bottom = left, top, left + width, top + height
-        return 1
-
-    desk.GetWindowRect = window_rect
     desk.GetWindowLongW = lambda h, _index: styles.get(_int_handle(h), 0)
-    monkeypatch.setattr(w, "list_app_windows", lambda: [gone, overlay, A, B])
+    monkeypatch.setattr(w, "get_visible_frame", frames.get)
+    monkeypatch.setattr(w, "get_window_class", lambda h: classes.get(h, "Game"))
+    monkeypatch.setattr(w, "list_app_windows", lambda: [gone, overlay, shell, A, B])
     find = w.find_window_at_point_excluding
     assert find(100, 50, lambda _h: False) == A  # topmost; left / top edges are inside
-    assert find(900, 50, lambda _h: False) == B  # right edge is outside
-    assert find(100, 50, lambda h: h == A) == B
+    assert find(905, 300, lambda _h: False) == B  # only in A's invisible border
+    assert find(300, 30, lambda _h: False) is None  # A's title bar: not the window behind it
+    assert find(300, 30, lambda h: h == A) == B
     assert find(-500, 999, lambda _h: False) == B
     assert find(100, 50, lambda _h: True) is None
     assert find(2500, 2500, lambda _h: False) is None
+    for name in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+        classes[shell] = name
+        assert find(2500, 2500, lambda _h: False) is None

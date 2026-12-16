@@ -69,6 +69,10 @@ _OEM_VK_TO_NAME: dict[int, str] = {
     0xDD: "]",
     0xDE: "'",
     0xDF: "`",  # VK_OEM_8: the backtick key on UK layouts
+    # Numpad operators. Not here: "+" (separates combos) and the decimal key (differs per layout)
+    0x6A: "*",
+    0x6D: "-",
+    0x6F: "/",
 }
 
 
@@ -88,6 +92,10 @@ def vk_to_key_token(vk: int | None) -> str | None:
     if 0x70 <= vk <= 0x87:
         return f"F{vk - 0x6F}"
     return _OEM_VK_TO_NAME.get(vk)
+
+
+# Windows repeats a held key after at most 1 s; a later press means that the release was missed
+KEY_REPEAT_MAX_SEC = 1.2
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +203,7 @@ class GlobalHotkeyManager:
         self._suspended = False
         self._pressed_modifiers: set[str] = set()
         self._last_fire: dict[str, float] = {}
+        self._held_since: dict[str, float] = {}  # held key -> time of its last press or repeat
         self._listener: keyboard.Listener | None = None
 
         self._record_binding: HotkeyBinding | None = parse_hotkey(record_hotkey)
@@ -229,6 +238,7 @@ class GlobalHotkeyManager:
             self._listener = None
         with self._lock:
             self._pressed_modifiers.clear()
+            self._held_since.clear()
 
     def _can_fire(self, tag: str) -> bool:
         now = time.perf_counter()
@@ -237,6 +247,12 @@ class GlobalHotkeyManager:
             return False
         self._last_fire[tag] = now
         return True
+
+    def _is_repeat(self, token: str) -> bool:
+        now = time.perf_counter()
+        prev = self._held_since.get(token)
+        self._held_since[token] = now
+        return prev is not None and now - prev < KEY_REPEAT_MAX_SEC
 
     def _handle_press(self, key: keyboard.Key | keyboard.KeyCode | None) -> None:
         token = pynput_key_to_token(key)
@@ -248,6 +264,8 @@ class GlobalHotkeyManager:
             if token in MODIFIER_ORDER:
                 self._pressed_modifiers.add(token)
                 return
+            # Holding a key is one press: a repeat must not toggle or confirm anything
+            repeat = self._is_repeat(token)
             if self._suspended:
                 return
 
@@ -255,6 +273,8 @@ class GlobalHotkeyManager:
             if self._stop_binding and self._stop_binding.matches(active_mods, token):
                 if self._can_fire("stop"):
                     action = self._on_emergency_stop
+            elif repeat:
+                return
             elif self._record_binding and self._record_binding.matches(active_mods, token):
                 if self._can_fire("record"):
                     action = self._on_toggle_record
@@ -267,6 +287,10 @@ class GlobalHotkeyManager:
 
     def _handle_release(self, key: keyboard.Key | keyboard.KeyCode | None) -> None:
         token = pynput_key_to_token(key)
-        if token in MODIFIER_ORDER:
-            with self._lock:
+        if token is None:
+            return
+        with self._lock:
+            if token in MODIFIER_ORDER:
                 self._pressed_modifiers.discard(token)
+            else:
+                self._held_since.pop(token, None)

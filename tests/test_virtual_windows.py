@@ -1310,9 +1310,12 @@ def test_hotkeys_blocked_by_follow_host_say_so(make_window, monkeypatch) -> None
     monkeypatch.setattr(mw.time, "monotonic", lambda: clock[0])
     shown: list[str] = []
     monkeypatch.setattr(win, "_show_toast", shown.append)
+    beeps: list[int] = []
+    monkeypatch.setattr(mw, "warning_beep", lambda: beeps.append(1))
     for _ in range(5):  # a held key repeats
         win._on_hotkey_play()
         win._on_hotkey_record()
+    assert beeps == [1]
     assert shown == ["Hotkeys are off while Follow Host is on — turn it off in Virtual Win"]
     assert not win._player.is_playing and not win._recorder.is_recording
     clock[0] += mw.HOTKEYS_OFF_TOAST_SEC

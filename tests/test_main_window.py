@@ -14,6 +14,7 @@ from PySide6.QtCore import QEvent, Qt  # noqa: E402
 from PySide6.QtGui import QKeyEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
+from macrocorder.core import hotkeys as hotkeys_mod  # noqa: E402
 from macrocorder.core.hotkeys import GlobalHotkeyManager, pynput_key_to_token, vk_to_key_token  # noqa: E402
 from macrocorder.core.settings import SettingsStore  # noqa: E402
 from macrocorder.ui import main_window as mw  # noqa: E402
@@ -144,10 +145,65 @@ def test_captured_key_matches_the_global_listener(vk: int, token: str) -> None:
 def test_vk_tokens_of_letters_function_keys_and_fallbacks() -> None:
     assert [vk_to_key_token(v) for v in (0x30, 0x39, 0x41, 0x5A, 0x70, 0x87)] == ["0", "9", "A", "Z", "F1", "F24"]
     assert vk_to_key_token(None) is vk_to_key_token(0) is vk_to_key_token(0xE2) is None
-    # Keys without a fixed token keep using the character, as before
+    # Saved hotkeys on keys without a fixed token still match by character
+    assert pynput_key_to_token(keyboard.KeyCode(vk=0x6E, char=".")) == "."
     assert pynput_key_to_token(keyboard.KeyCode(vk=0x6A, char="*")) == "*"
     assert qt_key_event_to_hotkey(_qt_key(int(Qt.Key.Key_Asterisk), 0x6A, "*")) == "*"
     # Events without a native key code, and modifiers alone
     assert qt_key_event_to_hotkey(_qt_key(int(Qt.Key.Key_R), 0)) == "R"
     assert qt_key_event_to_hotkey(_qt_key(int(Qt.Key.Key_Shift), 0xA0)) is None
     assert qt_key_event_to_hotkey(_qt_key(int(Qt.Key.Key_Escape), 0x1B)) == "Esc"
+
+
+@pytest.mark.parametrize(
+    "key, vk, text",
+    [
+        (int(Qt.Key.Key_unknown), 0, ""),
+        (int(Qt.Key.Key_unknown), 0, "x"),
+        (0, 0, "é"),
+        (int(Qt.Key.Key_Dead_Acute), 0, "´"),
+        (int(Qt.Key.Key_Dead_Circumflex), 0xE2, "^"),
+        (int(Qt.Key.Key_Kanji), 0x19, ""),
+        (int(Qt.Key.Key_unknown), 0xE5, "あ"),  # VK_PROCESSKEY: an IME handles the key
+        (int(Qt.Key.Key_unknown), 0xE7, "é"),  # VK_PACKET: a character without a key
+    ],
+)
+def test_unmapped_keys_are_not_captured(app, window, key: int, vk: int, text: str) -> None:
+    event = _qt_key(key, vk, text, Qt.KeyboardModifier.ShiftModifier)
+    assert qt_key_event_to_hotkey(event) is None
+    button = window.settings_panel.play_btn
+    before = button.binding()
+    button._start_capture()
+    button.keyPressEvent(event)
+    assert button.is_capturing() and button.binding() == before  # still waits for a usable key
+    button.cancel_capture()
+
+
+def test_hotkey_tooltip_mentions_the_numpad(window) -> None:
+    for button in window.settings_panel._buttons.values():
+        assert "numpad" in button.toolTip()
+
+
+def test_holding_a_hotkey_is_one_press(monkeypatch) -> None:
+    clock = [100.0]
+    monkeypatch.setattr(hotkeys_mod.time, "perf_counter", lambda: clock[0])
+    fired: list[str] = []
+    manager = GlobalHotkeyManager(
+        lambda: fired.append("record"), lambda: fired.append("play"), lambda: fired.append("stop"), play_hotkey="`"
+    )
+    key = keyboard.KeyCode(vk=0xC0)
+    for step in (0.0, 0.5, 0.3, 0.3, 0.3):  # initial delay, then repeats slower than the debounce
+        clock[0] += step
+        manager._handle_press(key)
+    assert fired == ["play"]
+    manager._handle_release(key)
+    clock[0] += 0.3
+    manager._handle_press(key)
+    assert fired == ["play"] * 2
+    clock[0] += 5.0  # the release was missed, e.g. on the lock screen
+    manager._handle_press(key)
+    assert fired == ["play"] * 3
+    for _ in range(2):  # the kill switch is never held back
+        clock[0] += 0.3
+        manager._handle_press(keyboard.Key.esc)
+    assert fired[3:] == ["stop"] * 2

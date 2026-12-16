@@ -51,6 +51,8 @@ _QT_KEY_TO_TOKEN: dict[int, str] = {
     **{int(Qt.Key.Key_F1) + i: f"F{i + 1}" for i in range(24)},
 }
 
+HOTKEY_TOOLTIP = "Click, then press a key or combo.\nA digit hotkey also fires from the numpad."
+
 _QT_MODIFIER_KEYS = {
     int(Qt.Key.Key_Control),
     int(Qt.Key.Key_Shift),
@@ -75,17 +77,14 @@ def qt_key_event_to_hotkey(event: QKeyEvent) -> str | None:
     if qt_mods & Qt.KeyboardModifier.AltModifier:
         mods.append("Alt")
 
-    # Same virtual-key mapping as the global listener; event.text() would give "~" for Shift+`
+    # Same virtual-key mapping as the global listener. Never event.text(): that gives "~" for
+    # Shift+`, and for dead keys or an IME a character that the listener doesn't see.
     key_token: str | None = _QT_KEY_TO_TOKEN.get(qt_key) or vk_to_key_token(event.nativeVirtualKey())
     if key_token is None:
         if int(Qt.Key.Key_A) <= qt_key <= int(Qt.Key.Key_Z):
             key_token = chr(qt_key)
         elif int(Qt.Key.Key_0) <= qt_key <= int(Qt.Key.Key_9):
             key_token = chr(qt_key)
-        else:
-            raw = event.text()
-            if raw and len(raw) == 1 and raw.isprintable() and not raw.isspace():
-                key_token = raw.upper()
 
     if key_token is None:
         return None
@@ -271,6 +270,7 @@ class SettingsPanel(IOSCard):
         root.addWidget(self.hotkey_group)
 
         for action_key, btn in self._buttons.items():
+            btn.setToolTip(HOTKEY_TOOLTIP)
             btn.binding_captured.connect(lambda spec, k=action_key: self._on_binding_captured(k, spec))
             btn.capture_changed.connect(lambda active, k=action_key: self._on_capture_changed(k, active))
 

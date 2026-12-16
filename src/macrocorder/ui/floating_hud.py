@@ -9,6 +9,7 @@ from PySide6.QtGui import QColor, QFont, QGuiApplication, QMouseEvent, QPainter,
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
 
 from macrocorder.ui import icons
+from macrocorder.ui.notice_popup import NOTICE_MS, NOTICE_TEXT_STYLE
 from macrocorder.ui.themes import ThemePalette
 from macrocorder.ui.window_drag import start_system_move
 
@@ -19,6 +20,8 @@ class FloatingHUD(QWidget):
     stop_requested = Signal()
     expand_requested = Signal()
 
+    PILL_WIDTH = 296
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowFlags(
@@ -27,7 +30,7 @@ class FloatingHUD(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setFixedSize(296, 44)
+        self.setFixedSize(self.PILL_WIDTH, 44)
 
         self._bg = QColor("#111214")
         self._border = QColor("#35373C")
@@ -73,8 +76,19 @@ class FloatingHUD(QWidget):
         )
         self.stop_btn.clicked.connect(self.stop_requested.emit)
 
+        # Replaces both labels for a moment, see show_notice()
+        self.notice_lbl = QLabel("")
+        self.notice_lbl.setTextFormat(Qt.TextFormat.PlainText)  # window titles are not markup
+        self.notice_lbl.setStyleSheet(NOTICE_TEXT_STYLE)
+        self.notice_lbl.setVisible(False)
+        self._notice_timer = QTimer(self)
+        self._notice_timer.setSingleShot(True)
+        self._notice_timer.setInterval(NOTICE_MS)
+        self._notice_timer.timeout.connect(self._end_notice)
+
         layout.addWidget(self.status_lbl)
         layout.addWidget(self.detail_lbl, 1)
+        layout.addWidget(self.notice_lbl, 1)
         layout.addWidget(self.stop_btn)
 
     def apply_theme(self, theme: ThemePalette) -> None:
@@ -110,7 +124,30 @@ class FloatingHUD(QWidget):
         if not self._pulse_timer.isActive():
             self._pulse_timer.start()
 
+    def show_notice(self, text: str) -> None:
+        """Show `text` instead of the status for NOTICE_MS; the pill grows around its center to fit."""
+        self.notice_lbl.setText(text)
+        self._set_notice_visible(True)
+        self._set_width_centered(max(self.PILL_WIDTH, self.layout().sizeHint().width()))
+        self._notice_timer.start()
+
+    def _end_notice(self) -> None:
+        self._notice_timer.stop()
+        self._set_notice_visible(False)
+        self._set_width_centered(self.PILL_WIDTH)
+
+    def _set_notice_visible(self, visible: bool) -> None:
+        for label, shown in ((self.status_lbl, not visible), (self.detail_lbl, not visible), (self.notice_lbl, visible)):
+            label.setVisible(shown)
+
+    def _set_width_centered(self, width: int) -> None:
+        if width != self.width():
+            x = self.x() + (self.width() - width) // 2
+            self.setFixedWidth(width)
+            self.move(x, self.y())
+
     def dismiss(self) -> None:
+        self._end_notice()
         self._pulse_timer.stop()
         self.hide()
 

@@ -308,6 +308,7 @@ class MacroRecording:
     name: str = "Untitled Macro"
     events: list[MacroEvent] = field(default_factory=list)
     targets: list[ClickTarget] = field(default_factory=list)
+    target_exe: str = ""  # program the macro was made for, e.g. "game.exe"; empty = unknown
     created_at: str = field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")
     )
@@ -361,6 +362,8 @@ class MacroRecording:
         }
         if self.targets:
             payload["targets"] = [t.to_dict() for t in self.targets]
+        if self.target_exe:
+            payload["target_exe"] = self.target_exe
         return payload
 
     @classmethod
@@ -371,4 +374,5 @@ class MacroRecording:
             updated_at=str(raw.get("updated_at", "")),
             events=[MacroEvent.from_dict(item) for item in raw.get("events", [])],
             targets=[ClickTarget.from_dict(item) for item in raw.get("targets", [])],
+            target_exe=str(raw.get("target_exe") or ""),
         )
