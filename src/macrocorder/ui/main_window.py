@@ -115,7 +115,7 @@ def _format_clock(seconds: float) -> str:
 class EngineSignals(QObject):
     """Thread-safe Qt signal bridge for background recorder, player, and hotkey threads."""
 
-    event_captured = Signal(object, int)
+    event_captured = Signal(object, int, int)  # event, index, recording session
     record_state_changed = Signal(bool)
     play_state_changed = Signal(bool)
     play_progress = Signal(object)
@@ -155,6 +155,10 @@ class MacrocorderWindow(QWidget):
         self._always_on_top = self._settings.always_on_top
         self._current_recording = MacroRecording(name="Quick Macro")
         self._live_event_count = 0
+        # Captured events reach the UI through a queue, so each carries the session it belongs to
+        self._record_session = 0  # number of the latest recording
+        self._live_session: int | None = None  # ... while it is running
+        self._live_handled_count = 0  # events of it the UI has taken over
         self._speed = self._settings.speed
         try:
             self._loop_mode = LoopMode(self._settings.loop_mode)
@@ -1110,12 +1114,20 @@ class MacrocorderWindow(QWidget):
 
         if self._recorder.is_recording:
             rec = self._recorder.stop(name=self.timeline_panel.name_input.text().strip() or "Quick Macro")
+            # `rec` is complete: events still queued for the UI are in it and get dropped on arrival
+            self._live_session = None
+            for event in rec.events[self._live_handled_count :]:
+                if event.rel_x is None:
+                    self._add_relative_coords(event)
             self._current_recording = rec
             self.timeline_panel.set_recording(rec)
             self._refresh_metrics()
             self._show_toast(f"Recorded {len(rec.events)} actions ({rec.duration:.2f}s)")
         else:
             self._live_event_count = 0
+            self._live_handled_count = 0
+            self._record_session += 1
+            self._live_session = self._record_session
             self._current_recording = MacroRecording(
                 name=self.timeline_panel.name_input.text().strip() or "Quick Macro"
             )
@@ -1211,8 +1223,11 @@ class MacrocorderWindow(QWidget):
     def _bg_on_event(self, event: MacroEvent) -> None:
         # Runs on the pynput listener thread; for mouse events even inside the low-level hook
         # callback. Time spent here delays input system-wide, so only hand the event over.
+        session = self._live_session
+        if session is None:
+            return  # recording just stopped; the recorder's result already has this event
         self._live_event_count += 1
-        self._signals.event_captured.emit(event, self._live_event_count - 1)
+        self._signals.event_captured.emit(event, self._live_event_count - 1, session)
 
     def _add_relative_coords(self, event: MacroEvent) -> None:
         """Fill a just captured event's target-relative position (shared with the recorder's list).
@@ -1225,7 +1240,10 @@ class MacrocorderWindow(QWidget):
             if rel_x is not None and get_root_window_at_point(event.x, event.y) == self._target_hwnd:
                 event.rel_x, event.rel_y = rel_x, rel_y
 
-    def _ui_on_event_captured(self, event: MacroEvent, idx: int) -> None:
+    def _ui_on_event_captured(self, event: MacroEvent, idx: int, session: int) -> None:
+        if session != self._live_session:
+            return  # queued before its recording stopped, which already contains it
+        self._live_handled_count += 1
         self._add_relative_coords(event)
         self._current_recording.events.append(event)
         self.timeline_panel.append_live_event(event, idx)

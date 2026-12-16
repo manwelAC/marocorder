@@ -22,6 +22,7 @@ from PySide6.QtGui import QMouseEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from macrocorder.core import player as player_mod  # noqa: E402
+from macrocorder.core import recorder as recorder_mod  # noqa: E402
 from macrocorder.core import win32_input as w  # noqa: E402
 from macrocorder.core.models import (  # noqa: E402
     ClickTarget,
@@ -541,7 +542,86 @@ def test_follower_picker_labels_duplicates_and_clearing(app: QApplication, windo
     assert not window.add_follower_btn.isVisible()
 
 
+class FakeListener:
+    """pynput listener stand-in: no hooks, the test feeds the recorder itself."""
+
+    def __init__(self, **_callbacks) -> None:
+        pass
+
+    def start(self) -> None:
+        pass
+
+    def stop(self) -> None:
+        pass
+
+
+@pytest.fixture
+def recording_window(window, monkeypatch):
+    monkeypatch.setattr(recorder_mod.mouse, "Listener", FakeListener)
+    monkeypatch.setattr(recorder_mod.keyboard, "Listener", FakeListener)
+    monkeypatch.setattr(window._recorder, "_exclude_point_check", None)  # pretend clicks miss the app
+    return window
+
+
+def _click_on_listener_thread(win, x: int, y: int) -> None:
+    """One recorded click whose UI signals stay queued until events are processed."""
+
+    def click() -> None:
+        for pressed in (True, False):
+            win._recorder._handle_click(x, y, recorder_mod.mouse.Button.left, pressed)
+
+    listener = threading.Thread(target=click)
+    listener.start()
+    listener.join()
+
+
+def _assert_timeline_matches(win, count: int) -> None:
+    assert len(win._current_recording.events) == count
+    assert win.timeline_panel._recording is win._current_recording
+    assert win.timeline_panel.list_widget.count() == count
+    assert win.timeline_panel._row_to_event_index == list(range(count))
+
+
+def test_events_queued_at_stop_are_not_recorded_twice(app: QApplication, recording_window) -> None:
+    win = recording_window
+    _pick(win, A, "Growtopia")
+    win.toggle_record()
+    _click_on_listener_thread(win, 300, 350)
+    app.processEvents()
+    _assert_timeline_matches(win, 2)
+
+    _click_on_listener_thread(win, 500, 350)  # still queued when recording stops
+    win.toggle_record()
+    _assert_timeline_matches(win, 4)
+    late = _ev(EventType.MOUSE_DOWN, x=1, y=1, button="left")
+    win._bg_on_event(late)  # listener thread that got here only after stop()
+    win._signals.event_captured.emit(late, 4, win._record_session)
+    app.processEvents()
+    _assert_timeline_matches(win, 4)
+    # Events the UI never handled live still got their window-relative position
+    assert [(e.rel_x, e.rel_y) for e in win._current_recording.events] == [(0.25, 0.5)] * 2 + [(0.5, 0.5)] * 2
+
+
+def test_queued_events_do_not_leak_into_the_next_recording(app: QApplication, recording_window) -> None:
+    win = recording_window
+    win.toggle_record()
+    _click_on_listener_thread(win, 300, 350)
+    win.toggle_record()
+    first = win._current_recording
+    win.toggle_record()  # restarted before the UI got to the first session's events
+    _click_on_listener_thread(win, 700, 350)
+    app.processEvents()
+    assert [e.x for e in win._current_recording.events] == [700, 700]
+    _assert_timeline_matches(win, 2)
+    win.toggle_record()
+    app.processEvents()
+    assert [e.x for e in win._current_recording.events] == [700, 700]
+    _assert_timeline_matches(win, 2)
+    assert [e.x for e in first.events] == [300, 300]
+
+
 def test_recorded_events_get_relative_coords_off_the_hook_thread(app: QApplication, window, monkeypatch) -> None:
+    window._live_session = 1
     real_rect, callers = mw.get_client_rect_screen, set()
     monkeypatch.setattr(
         mw, "get_client_rect_screen", lambda h: (callers.add(threading.get_ident()), real_rect(h))[1]
