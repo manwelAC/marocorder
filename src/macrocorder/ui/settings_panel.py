@@ -51,7 +51,10 @@ _QT_KEY_TO_TOKEN: dict[int, str] = {
     **{int(Qt.Key.Key_F1) + i: f"F{i + 1}" for i in range(24)},
 }
 
-HOTKEY_TOOLTIP = "Click, then press a key or combo.\nA digit hotkey also fires from the numpad."
+HOTKEY_TOOLTIP = (
+    "Click, then press a key or combo.\nA digit hotkey also fires from the numpad.\n"
+    "Messages about a refused hotkey can't show over an exclusive-fullscreen game: use borderless or windowed."
+)
 
 _QT_MODIFIER_KEYS = {
     int(Qt.Key.Key_Control),

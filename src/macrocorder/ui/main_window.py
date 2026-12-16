@@ -1167,11 +1167,14 @@ class MacrocorderWindow(QWidget):
         self._target_overlay.align_to_window(hwnd)
         if self._virtual_dialog is not None:
             self._virtual_dialog.set_auto_exe_path(get_window_exe_path(hwnd))
-        # Pins placed before this pick were relative to the old window (or to none)
+        self._recompile_pins()
+        self._show_toast(f"Ghost target: {_truncate(self._target_title or 'untitled window', 36)}")
+
+    def _recompile_pins(self) -> None:
+        """Pins placed before the target was chosen were relative to the old window (or to none)."""
         rec = self._current_recording
         if rec.targets and self._target_overlay.targets and len(rec.events) == len(self._event_to_target_idx):
             self._on_targets_changed()
-        self._show_toast(f"Ghost target: {_truncate(self._target_title or 'untitled window', 36)}")
 
     def _poll_auto_target(self) -> None:
         """Pick the window of --auto-target-exe once it was there at two polls in a row.
@@ -1406,16 +1409,18 @@ class MacrocorderWindow(QWidget):
         """(rel_x, rel_y) of a screen point in the Ghost target, or (None, None).
 
         Points outside the client area stay absolute: clamping them to its edge would turn
-        e.g. a title-bar or other-window click into a click on the wrong spot.
+        e.g. a title-bar or other-window click into a click on the wrong spot. Nothing is
+        relative to an auto-picked window until the user confirmed it.
         """
-        rect = get_client_rect_screen(self._target_hwnd)
+        rect = None if self._target_unconfirmed else get_client_rect_screen(self._target_hwnd)
         if rect is None or not is_point_in_rect(rect, x, y):
             return (None, None)
         return normalize_to_rect(rect, x, y) or (None, None)
 
     def _with_relative_coords(self, recording: MacroRecording) -> MacroRecording:
         """Copy of `recording` whose screen-only events also carry target-relative coordinates."""
-        rect = get_client_rect_screen(self._target_hwnd)  # once: recordings can be very long
+        # Once: recordings can be very long
+        rect = None if self._target_unconfirmed else get_client_rect_screen(self._target_hwnd)
         if rect is None:
             return recording
         events = []
@@ -1435,7 +1440,7 @@ class MacrocorderWindow(QWidget):
                 tgt = replace(tgt, rel_x=rel_x, rel_y=rel_y)
             targets.append(tgt)
         recording = targets_to_recording(targets, name=name)
-        # Positions relative to an unconfirmed window say nothing about the remembered program
+        # Pins may have moved over an unconfirmed window, which is not the remembered program
         recording.target_exe = "" if self._target_unconfirmed else self._target_exe
         return recording
 
@@ -1536,6 +1541,7 @@ class MacrocorderWindow(QWidget):
         if is_window_valid(self._target_hwnd):
             if self._target_unconfirmed:
                 self._remember_target_exe()  # this is that second press
+                self._recompile_pins()
         elif self._target_window_under_first_pin():
             if self._target_unconfirmed:
                 title = _truncate(self._target_title or "untitled window", 36)

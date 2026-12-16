@@ -676,17 +676,25 @@ def get_client_rect_screen(hwnd: int | None) -> ClientRect | None:
 
 
 def get_visible_frame(hwnd: int) -> ClientRect | None:
-    """Window rectangle in physical pixels without the invisible resize border around it."""
+    """Window rectangle in physical pixels without the invisible resize border around it.
+
+    Includes that border when DWM can't tell: better no window than the one behind a title bar.
+    """
+    rect = wintypes.RECT()
     try:
-        rect = wintypes.RECT()
         failed = ctypes.windll.dwmapi.DwmGetWindowAttribute(
             wintypes.HWND(hwnd), DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), ctypes.sizeof(rect)
         )
-        if failed:
-            return None
-        return (int(rect.left), int(rect.top), int(rect.right - rect.left), int(rect.bottom - rect.top))
     except Exception:
-        return None
+        failed = True
+    if failed:
+        try:
+            with _PhysicalDpiContext():
+                if not _user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+                    return None
+        except Exception:
+            return None
+    return (int(rect.left), int(rect.top), int(rect.right - rect.left), int(rect.bottom - rect.top))
 
 
 def is_point_in_rect(rect: ClientRect, x: int, y: int) -> bool:

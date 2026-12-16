@@ -33,6 +33,8 @@ An **iOS-styled, Discord-themed** Windows desktop macro recorder and auto-clicke
 
 A digit hotkey also fires from the numpad. Shifted punctuation is saved by its key, for example ``Shift+` ``: a hotkey that an older version saved as `Shift+~` never fired and must be captured again.
 
+When a hotkey is refused, or an auto-picked window needs confirmation, Macrocorder beeps and shows why in the HUD or in a small popup. Neither can be drawn over a game in exclusive fullscreen; borderless or windowed mode works.
+
 ## Quick Start
 
 Double-click **`launch.bat`**, or run via PowerShell:

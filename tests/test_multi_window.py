@@ -805,12 +805,15 @@ def test_unknown_window_under_pin_1_needs_a_second_press(pin_window, desk: FakeD
     assert not win._player.is_playing and desk.posts == [] and win.beeps == [1]
     assert win._target_hwnd == A and win.target_window_lbl.text() == "Win1000"
     assert win.toast_label.text() == "Ghost target: Win1000 — press Play again to start"
-    assert [(e.rel_x, e.rel_y) for e in win._current_recording.events[::2]] == [(0.25, 0.5), (0.5, 0.5)]
+    def rel() -> list:
+        return [(e.rel_x, e.rel_y) for e in win._current_recording.events[::2]]
+
+    assert rel() == [(None, None)] * 2
     assert win._target_exe == win._compile_targets("x").target_exe == ""  # not confirmed yet
 
     getattr(win, start)()
     assert win._player.is_playing and win._playing_config.target_hwnd == A
-    assert len(win.asked) == len(win.beeps) == 1
+    assert len(win.asked) == len(win.beeps) == 1 and rel() == [(0.25, 0.5), (0.5, 0.5)]
     assert win._current_recording.target_exe == win._compile_targets("x").target_exe == "game.exe"
 
 
@@ -835,6 +838,22 @@ def test_window_of_the_remembered_program_starts_right_away(pin_window, desk: Fa
         assert win._compile_targets("x").target_exe == ""
         desk.rects[B] = rect
         win._target_hwnd = None
+
+
+def test_nothing_is_stored_relative_to_an_unconfirmed_window(pin_window) -> None:
+    win = pin_window
+    win.toggle_play()
+    assert win._target_hwnd == A and win._target_unconfirmed
+    rec = MacroRecording(events=[_ev(EventType.MOUSE_DOWN, x=300, y=350, button="left")])
+    event = rec.events[0]
+    win._add_relative_coords(event)  # what recording does with every captured event
+    assert (event.rel_x, event.rel_y) == (None, None)
+    assert win._with_relative_coords(rec).events[0].rel_x is None  # e.g. published to followers
+    assert win._compile_targets("x").targets[0].rel_x is None
+
+    _pick(win, A, "Game")
+    win._add_relative_coords(event)
+    assert (event.rel_x, event.rel_y) == (0.25, 0.5)
 
 
 @pytest.mark.parametrize("path", [None, r"C:\Windows\System32\ApplicationFrameHost.exe"])
@@ -978,3 +997,25 @@ def test_find_window_at_point_excluding(desk: FakeDesktop, monkeypatch) -> None:
     for name in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
         classes[shell] = name
         assert find(2500, 2500, lambda _h: False) is None
+
+
+def test_title_bar_is_found_without_dwm(desk: FakeDesktop, monkeypatch) -> None:
+    desk.rects = {A: (100, 50, 800, 600), B: (-500, 0, 2000, 1000)}
+    outer = {A: (92, 20, 908, 658)}
+
+    def window_rect(h, ref):
+        if _int_handle(h) not in outer:
+            return 0
+        ref._obj.left, ref._obj.top, ref._obj.right, ref._obj.bottom = outer[_int_handle(h)]
+        return 1
+
+    desk.GetWindowRect = window_rect
+    desk.GetWindowLongW = lambda _h, _index: 0
+    monkeypatch.setattr(w, "get_window_class", lambda _h: "Game")
+    monkeypatch.setattr(w, "list_app_windows", lambda: [A, B])
+    # The fake handles make the real DwmGetWindowAttribute fail
+    assert w.get_visible_frame(A) == (92, 20, 816, 638) and w.get_visible_frame(B) is None
+    find = w.find_window_at_point_excluding
+    assert find(300, 30, lambda _h: False) is None  # A's title bar
+    assert find(300, 300, lambda _h: False) == A
+    assert find(1000, 300, lambda _h: False) == B
