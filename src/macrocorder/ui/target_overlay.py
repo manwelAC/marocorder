@@ -14,6 +14,7 @@ from PySide6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
+    QScreen,
 )
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -42,15 +43,27 @@ def _has_native_windows() -> bool:
     return QGuiApplication.platformName() == "windows"
 
 
-def physical_to_logical(px: int, py: int) -> QPoint:
-    """Map a desktop pixel to Qt coordinates: each screen keeps its physical origin and is scaled from there."""
-    screens = QGuiApplication.screens()
-    for screen in screens:
+def screen_at_physical(px: float, py: float) -> QScreen | None:
+    """The screen showing a desktop pixel: each screen keeps its physical origin and is scaled from there."""
+    for screen in QGuiApplication.screens():
         geo, dpr = screen.geometry(), screen.devicePixelRatio()
-        x, y = (px - geo.x()) / dpr, (py - geo.y()) / dpr
-        if 0 <= x < geo.width() and 0 <= y < geo.height():
-            return QPoint(round(geo.x() + x), round(geo.y() + y))
-    return QPoint(px, py)
+        if 0 <= (px - geo.x()) / dpr < geo.width() and 0 <= (py - geo.y()) / dpr < geo.height():
+            return screen
+    return None
+
+
+def physical_to_logical(px: int, py: int) -> QPoint:
+    """Map a desktop pixel to Qt coordinates."""
+    screen = screen_at_physical(px, py)
+    if screen is None:
+        return QPoint(px, py)
+    geo, dpr = screen.geometry(), screen.devicePixelRatio()
+    return QPoint(round(geo.x() + (px - geo.x()) / dpr), round(geo.y() + (py - geo.y()) / dpr))
+
+
+def scale_at_physical(px: float, py: float) -> float:
+    screen = screen_at_physical(px, py)
+    return screen.devicePixelRatio() if screen is not None else 1.0
 
 
 class TargetPinWidget(QWidget):
@@ -161,13 +174,14 @@ class TargetPinWidget(QWidget):
             self._target.y = int(round(c.y() * dpr))
         self._refresh_tooltip()
 
+    def physical_center(self) -> QPoint | None:
+        # geometry() only follows a native move once its events are processed, so ask Windows
+        center = get_window_center_physical(int(self.winId())) if _has_native_windows() else None
+        return QPoint(*center) if center is not None else None
+
     def logical_center(self) -> QPoint:
-        # geometry() only follows a native move once its events are processed, so start from the pixel
-        if _has_native_windows():
-            center = get_window_center_physical(int(self.winId()))
-            if center is not None:
-                return physical_to_logical(*center)
-        return self.geometry().center()
+        center = self.physical_center()
+        return physical_to_logical(center.x(), center.y()) if center is not None else self.geometry().center()
 
     def _refresh_tooltip(self) -> None:
         btn = self._target.button.capitalize()
@@ -338,14 +352,14 @@ class TargetPinWidget(QWidget):
             p.drawText(br, Qt.AlignmentFlag.AlignCenter, badge)
 
 
-class TargetPathOverlay(QWidget):
-    """Full-desktop transparent click-through overlay painting connecting lines 1 -> 2 -> 3."""
+class PathLineWindow(QWidget):
+    """Transparent click-through window painting one screen's part of the connecting lines."""
 
-    def __init__(self, theme: ThemePalette) -> None:
+    def __init__(self, overlay: TargetPathOverlay) -> None:
         super().__init__()
-        self._theme = theme
-        self._points: list[QPoint] = []
-        self._active_index = -1
+        self._overlay = overlay
+        self._origin = QPoint()
+        self._scale = 1.0
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -356,70 +370,96 @@ class TargetPathOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
 
-    def apply_theme(self, theme: ThemePalette) -> None:
-        self._theme = theme
+    def cover(self, screen: QScreen) -> None:
+        geo = screen.geometry()
+        self._origin, self._scale = geo.topLeft(), screen.devicePixelRatio()
+        if self.geometry() != geo:
+            self.setGeometry(geo)
+        if not self.isVisible():
+            self.show()
+            set_window_click_through(int(self.winId()), True)
         self.update()
 
-    def sync_geometry(self) -> None:
-        screen = QGuiApplication.primaryScreen()
-        if screen is not None:
-            self.setGeometry(screen.virtualGeometry())
-
-    def set_points(self, global_points: list[QPoint], active_index: int = -1) -> None:
-        self._points = list(global_points)
-        self._active_index = active_index
-        if len(self._points) >= 2:
-            self.sync_geometry()
-            if not self.isVisible():
-                self.show()
-                set_window_click_through(int(self.winId()), True)
-            self.update()
-        else:
-            self.hide()
-
     def paintEvent(self, event) -> None:
-        if len(self._points) < 2:
-            return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.scale(1.0 / self._scale, 1.0 / self._scale)
+        p.translate(-self._origin.x(), -self._origin.y())
+        self._overlay.paint_lines(p, self._scale)
 
-        origin = self.geometry().topLeft()
-        local_pts = [pt - origin for pt in self._points]
 
-        for i in range(len(local_pts) - 1):
-            a = QPointF(local_pts[i])
-            b = QPointF(local_pts[i + 1])
+class TargetPathOverlay:
+    """Connecting lines 1 -> 2 -> 3 between physical pin centers, over all screens.
+
+    A window has a single scale, so one window across screens with different scaling misses the
+    pins. Each screen gets its own window, and all of them paint the same desktop-pixel lines.
+    """
+
+    def __init__(self, theme: ThemePalette) -> None:
+        self._theme = theme
+        self._points: list[QPoint] = []
+        self._active_index = -1
+        self._windows: list[PathLineWindow] = []
+
+    def apply_theme(self, theme: ThemePalette) -> None:
+        self._theme = theme
+        for window in self._windows:
+            window.update()
+
+    def set_points(self, physical_points: list[QPoint], active_index: int = -1) -> None:
+        self._points = list(physical_points)
+        self._active_index = active_index
+        if len(self._points) < 2:
+            self.hide()
+            return
+        screens = QGuiApplication.screens()
+        while len(self._windows) > len(screens):
+            window = self._windows.pop()
+            window.hide()
+            window.deleteLater()
+        while len(self._windows) < len(screens):
+            self._windows.append(PathLineWindow(self))
+        for window, screen in zip(self._windows, screens):
+            window.cover(screen)
+
+    def hide(self) -> None:
+        for window in self._windows:
+            window.hide()
+
+    def paint_lines(self, p: QPainter, scale: float) -> None:
+        """Paint all lines in desktop pixels; `scale` is that of the screen being painted."""
+        for i, (first, second) in enumerate(zip(self._points, self._points[1:])):
+            a, b = QPointF(first), QPointF(second)
             dx = b.x() - a.x()
             dy = b.y() - a.y()
             dist = math.hypot(dx, dy)
-            if dist < 44.0:
+            # Start & end outside the 20px pin circles, which are drawn at their own screen's scale
+            gap_a = 22.0 * scale_at_physical(a.x(), a.y())
+            gap_b = 22.0 * scale_at_physical(b.x(), b.y())
+            if dist < gap_a + gap_b:
                 continue
 
             ux, uy = dx / dist, dy / dist
-            # Start & end outside the 20px pin circles
-            start = QPointF(a.x() + ux * 22.0, a.y() + uy * 22.0)
-            end = QPointF(b.x() - ux * 22.0, b.y() - uy * 22.0)
+            start = QPointF(a.x() + ux * gap_a, a.y() + uy * gap_a)
+            end = QPointF(b.x() - ux * gap_b, b.y() - uy * gap_b)
 
             is_active_seg = i == self._active_index
             color = QColor(self._theme.green if is_active_seg else self._theme.blurple)
             color.setAlpha(210 if is_active_seg else 165)
 
-            pen = QPen(color, 4.0 if is_active_seg else 3.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
-            p.setPen(pen)
+            width = (4.0 if is_active_seg else 3.2) * scale
+            p.setPen(QPen(color, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             p.drawLine(start, end)
 
             # Clean directional chevron at midpoint
             mid = QPointF((start.x() + end.x()) / 2.0, (start.y() + end.y()) / 2.0)
-            arrow_len = 8.0
-            perp_x, perp_y = -uy, ux
-            tip = QPointF(mid.x() + ux * (arrow_len * 0.6), mid.y() + uy * (arrow_len * 0.6))
-            left_pt = QPointF(mid.x() - ux * (arrow_len * 0.5) + perp_x * 5.0, mid.y() - uy * (arrow_len * 0.5) + perp_y * 5.0)
-            right_pt = QPointF(mid.x() - ux * (arrow_len * 0.5) - perp_x * 5.0, mid.y() - uy * (arrow_len * 0.5) - perp_y * 5.0)
+            mid_scale = scale_at_physical(mid.x(), mid.y())
+            tip, back, half = 4.8 * mid_scale, 4.0 * mid_scale, 5.0 * mid_scale
 
             path = QPainterPath()
-            path.moveTo(tip)
-            path.lineTo(left_pt)
-            path.lineTo(right_pt)
+            path.moveTo(mid.x() + ux * tip, mid.y() + uy * tip)
+            path.lineTo(mid.x() - ux * back - uy * half, mid.y() - uy * back + ux * half)
+            path.lineTo(mid.x() - ux * back + uy * half, mid.y() - uy * back - ux * half)
             path.closeSubpath()
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(color)
@@ -788,7 +828,7 @@ class TargetOverlayController(QObject):
 
     def _update_path_lines(self) -> None:
         if self._pins_visible and self._show_lines and len(self._pins) >= 2:
-            pts = [pin.logical_center() for pin in self._pins]
+            pts = [pin.physical_center() or pin.logical_center() for pin in self._pins]
             self._path_overlay.set_points(pts, active_index=self._active_index)
         else:
             self._path_overlay.hide()

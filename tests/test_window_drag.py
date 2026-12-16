@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 
@@ -10,9 +11,9 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QSize, Qt  # noqa: E402
-from PySide6.QtGui import QMouseEvent  # noqa: E402
+from PySide6.QtGui import QImage, QMouseEvent  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QWidget  # noqa: E402
 
 from macrocorder.core import win32_input as w  # noqa: E402
 from macrocorder.core.models import ClickTarget  # noqa: E402
@@ -289,3 +290,78 @@ def test_restored_pin_is_drawn_on_its_target(pin, desktop: FakeUser32, point, lo
     pin.hide()
     pin.show()
     assert desktop.moves == moves
+
+
+# ---------------------------------------------------------------------------
+# Lines between the pins
+# ---------------------------------------------------------------------------
+def paint_screen(window: to.PathLineWindow, screen: FakeScreen) -> QImage:
+    """What the window shows, in the physical pixels of its screen."""
+    dpr = screen.devicePixelRatio()
+    image = QImage(screen.geometry().size() * dpr, QImage.Format.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(dpr)
+    image.fill(Qt.GlobalColor.transparent)
+    window.render(image, QPoint(), renderFlags=QWidget.RenderFlag.DrawChildren)
+    return image
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ((400, 300), (1300, 800)),
+        ((-1500, 200), (-500, 850)),
+        ((-1880, 40), (-60, 1040)),
+        ((-1200, 300), (900, 700)),
+        ((1500, 200), (-300, 900)),
+        ((-60, 500), (60, 560)),
+    ],
+)
+def test_lines_end_at_the_pins_on_every_screen(app: QApplication, desktop: FakeUser32, first, second) -> None:
+    overlay = to.TargetPathOverlay(THEMES["dark"])
+    overlay.set_points([QPoint(*first), QPoint(*second)])
+    screens = to.QGuiApplication.screens()
+    assert [win.geometry() for win in overlay._windows] == [s.geometry() for s in screens]
+    images = [paint_screen(win, s) for win, s in zip(overlay._windows, screens)]
+
+    def alpha(x: float, y: float) -> int:
+        index = 1 if x < 0 else 0
+        origin = screens[index].geometry().topLeft()
+        return images[index].pixelColor(math.floor(x - origin.x()), math.floor(y - origin.y())).alpha()
+
+    length = math.dist(first, second)
+    for here, there in ((first, second), (second, first)):
+        ux, uy = (there[0] - here[0]) / length, (there[1] - here[1]) / length
+        scale = 1.25 if here[0] < 0 else 1.0
+        assert alpha(here[0] + ux * 24 * scale, here[1] + uy * 24 * scale) > 100
+        assert alpha(here[0] + ux * 17 * scale, here[1] + uy * 17 * scale) == 0
+    overlay.hide()
+    assert not any(win.isVisible() for win in overlay._windows)
+
+
+def test_lines_follow_screens_being_removed_and_added(app: QApplication, desktop: FakeUser32, monkeypatch) -> None:
+    both = to.QGuiApplication.screens()
+    overlay = to.TargetPathOverlay(THEMES["dark"])
+    points = [QPoint(100, 100), QPoint(600, 100)]
+    for screens in (both, both[:1], both):
+        monkeypatch.setattr(to.QGuiApplication, "screens", lambda screens=screens: screens)
+        overlay.set_points(points)
+        assert [win.geometry() for win in overlay._windows] == [s.geometry() for s in screens]
+        assert all(win.isVisible() for win in overlay._windows)
+    overlay.set_points(points[:1])
+    assert not any(win.isVisible() for win in overlay._windows)
+
+
+def test_controller_draws_lines_between_physical_centers(app: QApplication, desktop: FakeUser32, monkeypatch) -> None:
+    centers: dict[int, tuple[int, int]] = {}
+
+    def move(hwnd: int, x: int, y: int) -> bool:
+        centers[hwnd] = (x, y)
+        return True
+
+    monkeypatch.setattr(to, "move_window_center_physical", move)
+    monkeypatch.setattr(to, "get_window_center_physical", centers.get)
+    controller = to.TargetOverlayController(THEMES["dark"])
+    wanted = [(-1500, 300), (-770, 501), (900, 700)]
+    controller.load_targets([ClickTarget(x=x, y=y) for x, y in wanted])
+    assert [p.toTuple() for p in controller._path_overlay._points] == wanted
+    controller.dismiss_all()
