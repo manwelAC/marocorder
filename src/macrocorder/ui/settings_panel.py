@@ -23,7 +23,7 @@ from macrocorder.core.settings import (
     AppSettings,
 )
 from macrocorder.ui.themes import ThemePalette
-from macrocorder.ui.widgets import IOSCard, IOSPillButton
+from macrocorder.ui.widgets import IOSCard, IOSPillButton, IOSSettingRow, IOSToggleSwitch
 
 
 _QT_KEY_TO_TOKEN: dict[int, str] = {
@@ -226,8 +226,8 @@ class SettingsPanel(IOSCard):
         self._settings_path = settings_path
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 14, 14, 14)
-        root.setSpacing(12)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(10)
 
         # Header
         hdr = QHBoxLayout()
@@ -244,8 +244,8 @@ class SettingsPanel(IOSCard):
         self.hotkey_group = QFrame()
         self.hotkey_group.setObjectName("SettingsGroup")
         hg_lay = QVBoxLayout(self.hotkey_group)
-        hg_lay.setContentsMargins(12, 10, 12, 10)
-        hg_lay.setSpacing(10)
+        hg_lay.setContentsMargins(12, 8, 12, 8)
+        hg_lay.setSpacing(7)
 
         self.rec_btn = HotkeyRecorderButton(DEFAULT_RECORD_HOTKEY)
         self.play_btn = HotkeyRecorderButton(DEFAULT_PLAY_HOTKEY)
@@ -282,11 +282,47 @@ class SettingsPanel(IOSCard):
         self.feedback_label.setObjectName("MutedText")
         root.addWidget(self.feedback_label)
 
+        # Capture & HUD toggles (MacrocorderWindow aliases the switches and persists them)
+        capture_title = QLabel("CAPTURE & HUD")
+        capture_title.setObjectName("SectionHeader")
+        root.addWidget(capture_title)
+
+        self.sw_mouse_move = IOSToggleSwitch(checked=True, accent="green")
+        self.sw_clicks_scroll = IOSToggleSwitch(checked=True, accent="green")
+        self.sw_keyboard = IOSToggleSwitch(checked=True, accent="green")
+        self.sw_dynamic_island = IOSToggleSwitch(checked=True, accent="blurple")
+        self._switches = (
+            self.sw_mouse_move,
+            self.sw_clicks_scroll,
+            self.sw_keyboard,
+            self.sw_dynamic_island,
+        )
+
+        self.capture_group = QFrame()
+        self.capture_group.setObjectName("SettingsGroup")
+        cg_lay = QVBoxLayout(self.capture_group)
+        cg_lay.setContentsMargins(10, 4, 10, 4)
+        cg_lay.setSpacing(0)
+        self._capture_dividers: list[QFrame] = []
+        for title_text, hint, switch in (
+            ("Mouse Movement", "Smooth 60Hz cursor path tracking", self.sw_mouse_move),
+            ("Mouse Clicks & Scroll", "Left, right, middle buttons & wheel", self.sw_clicks_scroll),
+            ("Keyboard Taps", "Full key press/release with Win32 VKs", self.sw_keyboard),
+            ("Dynamic Island HUD", "Collapse to floating mini-pill while active", self.sw_dynamic_island),
+        ):
+            if cg_lay.count():
+                divider = QFrame()
+                divider.setFixedHeight(1)
+                self._capture_dividers.append(divider)
+                cg_lay.addWidget(divider)
+            cg_lay.addWidget(IOSSettingRow(title_text, hint, switch))
+        root.addWidget(self.capture_group)
+
         # Storage info card
         self.storage_box = QFrame()
         self.storage_box.setObjectName("SettingsGroup")
         sb_lay = QVBoxLayout(self.storage_box)
-        sb_lay.setContentsMargins(12, 10, 12, 10)
+        sb_lay.setContentsMargins(12, 8, 12, 8)
         sb_lay.setSpacing(4)
 
         sb_title = QLabel("PERSISTENT PROFILE")
@@ -347,9 +383,12 @@ class SettingsPanel(IOSCard):
             f"border: 1px solid {theme.border_subtle}; border-radius: 12px; }}"
         )
         self.hotkey_group.setStyleSheet(group_css)
+        self.capture_group.setStyleSheet(group_css)
         self.storage_box.setStyleSheet(group_css)
-        self._div1.setStyleSheet(f"background-color: {theme.border_subtle};")
-        self._div2.setStyleSheet(f"background-color: {theme.border_subtle};")
+        for divider in (self._div1, self._div2, *self._capture_dividers):
+            divider.setStyleSheet(f"background-color: {theme.border};")
+        for switch in self._switches:
+            switch.apply_theme(theme)
 
         self.saved_pill.setStyleSheet(
             f"background-color: rgba(35, 165, 90, 0.18); color: {theme.green}; "

@@ -9,7 +9,6 @@ from PySide6.QtCore import QObject, QPoint, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
     QProgressBar,
@@ -70,6 +69,9 @@ SPEED_PRESET_LABELS = ["0.5×", "1×", "1.5×", "2×", "4×"]
 
 PLAYBACK_MODES = [PlaybackMode.STANDARD, PlaybackMode.BACKGROUND, PlaybackMode.SNAP_BACK]
 PLAYBACK_MODE_LABELS = ["Standard", "Ghost BG", "Snap-Back"]
+PLAYBACK_MODE_BADGES = ["OS SendInput Cursor", "Background PostMessage", "Instant Snap-Back"]
+PLAYBACK_MODE_HEADERS = ["STANDARD CURSOR MODE", "TARGET WINDOW", "SNAP-BACK CURSOR MODE"]
+NO_TARGET_TEXT = "No window selected — click Pick Window"
 PLAYBACK_MODE_HINTS = [
     "Real cursor replays the macro",
     "Posts clicks to the picked window · cursor stays free",
@@ -130,7 +132,7 @@ class MacrocorderWindow(QWidget):
         self.setWindowTitle("Macrocorder")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.resize(880, 750)
+        self.resize(900, 750)
         self.setMinimumSize(870, 730)
 
         self._hydrating = True
@@ -232,8 +234,8 @@ class MacrocorderWindow(QWidget):
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(16, 14, 16, 14)
-        outer.setSpacing(12)
+        outer.setContentsMargins(16, 10, 16, 10)
+        outer.setSpacing(10)
 
         # 1. Custom iOS / macOS Title Header
         outer.addWidget(self._build_titlebar())
@@ -243,11 +245,11 @@ class MacrocorderWindow(QWidget):
         content.setSpacing(14)
 
         left_col = QVBoxLayout()
-        left_col.setSpacing(12)
+        left_col.setSpacing(10)
         left_col.addWidget(self._build_transport_card())
         left_col.addWidget(self._build_speed_loop_card())
-        left_col.addWidget(self._build_options_card())
-        left_col.addStretch(1)
+        # Last card absorbs the spare height so both columns end on the same line
+        left_col.addWidget(self._build_options_card(), 1)
 
         right_col = QVBoxLayout()
         right_col.setSpacing(10)
@@ -286,6 +288,12 @@ class MacrocorderWindow(QWidget):
         self.settings_panel.capture_state_changed.connect(self._on_hotkey_capture_state)
         self.settings_panel.reset_hotkeys_requested.connect(self._reset_hotkeys_to_default)
         self.settings_panel.reset_all_requested.connect(self._reset_all_settings)
+        self.sw_mouse_move = self.settings_panel.sw_mouse_move
+        self.sw_clicks_scroll = self.settings_panel.sw_clicks_scroll
+        self.sw_keyboard = self.settings_panel.sw_keyboard
+        self.sw_dynamic_island = self.settings_panel.sw_dynamic_island
+        for sw in (self.sw_mouse_move, self.sw_clicks_scroll, self.sw_keyboard, self.sw_dynamic_island):
+            sw.toggled.connect(self._on_option_toggled)
 
         self.right_stack.addWidget(self.timeline_panel)
         self.right_stack.addWidget(self.targets_panel)
@@ -302,7 +310,7 @@ class MacrocorderWindow(QWidget):
 
     def _build_titlebar(self) -> QWidget:
         bar = QWidget()
-        bar.setFixedHeight(36)
+        bar.setFixedHeight(34)
         layout = QHBoxLayout(bar)
         layout.setContentsMargins(4, 0, 4, 0)
         layout.setSpacing(10)
@@ -358,8 +366,8 @@ class MacrocorderWindow(QWidget):
         card = IOSCard()
         self.transport_card = card
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(12)
+        layout.setContentsMargins(18, 10, 18, 10)
+        layout.setSpacing(10)
 
         # Top row: Status pill + Timer clock
         top = QHBoxLayout()
@@ -426,7 +434,7 @@ class MacrocorderWindow(QWidget):
         card = IOSCard()
         self.speed_loop_card = card
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setContentsMargins(18, 10, 18, 10)
         layout.setSpacing(10)
 
         # Speed section
@@ -437,18 +445,10 @@ class MacrocorderWindow(QWidget):
         self.speed_value_lbl.setStyleSheet(
             "color: #5865F2; font-size: 13px; font-weight: 700;"
         )
-        spd_hdr.addWidget(spd_title)
-        spd_hdr.addStretch(1)
-        spd_hdr.addWidget(self.speed_value_lbl)
-        layout.addLayout(spd_hdr)
+        self.speed_value_lbl.setFixedWidth(40)
+        self.speed_value_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
-        self.speed_segment = IOSSegmentedControl(SPEED_PRESET_LABELS, selected_index=1, height=32)
-        self.speed_segment.currentIndexChanged.connect(self._on_speed_preset_changed)
-        layout.addWidget(self.speed_segment)
-
-        # Fine slider (2..100 => 0.2x..10.0x)
-        slider_row = QHBoxLayout()
-        slider_row.setSpacing(8)
+        # Fine slider (2..100 => 0.2x..10.0x) shares the header line to save height
         min_lbl = QLabel("0.2×")
         min_lbl.setObjectName("MutedText")
         self.speed_slider = QSlider(Qt.Orientation.Horizontal)
@@ -457,10 +457,18 @@ class MacrocorderWindow(QWidget):
         self.speed_slider.valueChanged.connect(self._on_speed_slider_changed)
         max_lbl = QLabel("10×")
         max_lbl.setObjectName("MutedText")
-        slider_row.addWidget(min_lbl)
-        slider_row.addWidget(self.speed_slider, 1)
-        slider_row.addWidget(max_lbl)
-        layout.addLayout(slider_row)
+        spd_hdr.setSpacing(8)
+        spd_hdr.addWidget(spd_title)
+        spd_hdr.addSpacing(8)
+        spd_hdr.addWidget(min_lbl)
+        spd_hdr.addWidget(self.speed_slider, 1)
+        spd_hdr.addWidget(max_lbl)
+        spd_hdr.addWidget(self.speed_value_lbl)
+        layout.addLayout(spd_hdr)
+
+        self.speed_segment = IOSSegmentedControl(SPEED_PRESET_LABELS, selected_index=1, height=34)
+        self.speed_segment.currentIndexChanged.connect(self._on_speed_preset_changed)
+        layout.addWidget(self.speed_segment)
 
         # Divider
         self.sl_divider = QFrame()
@@ -476,17 +484,14 @@ class MacrocorderWindow(QWidget):
         loop_hdr.addWidget(loop_title)
         loop_hdr.addStretch(1)
         loop_hdr.addWidget(self.loop_summary_lbl)
-        layout.addLayout(loop_hdr)
 
-        self.loop_segment = IOSSegmentedControl(["Once", "Repeat", "∞ Infinite"], selected_index=0, height=32)
-        self.loop_segment.currentIndexChanged.connect(self._on_loop_mode_changed)
-        layout.addWidget(self.loop_segment)
-
-        # Repeat count + inter-loop delay controls
+        # Repeat count + inter-loop delay controls: replace the summary text on the header line,
+        # whose height is reserved so changing the loop mode never resizes the card
+        loop_hdr.addStrut(26)
         self.loop_extra_widget = QWidget()
-        self.loop_extra_widget.setFixedHeight(36)
+        self.loop_extra_widget.setFixedHeight(26)
         extra_lay = QHBoxLayout(self.loop_extra_widget)
-        extra_lay.setContentsMargins(0, 4, 0, 2)
+        extra_lay.setContentsMargins(0, 0, 0, 0)
         extra_lay.setSpacing(10)
 
         self.count_wrap = QWidget()
@@ -498,7 +503,7 @@ class MacrocorderWindow(QWidget):
         self.loop_count_spin = QSpinBox()
         self.loop_count_spin.setRange(2, 9999)
         self.loop_count_spin.setValue(5)
-        self.loop_count_spin.setFixedSize(82, 30)
+        self.loop_count_spin.setFixedSize(76, 26)
         self.loop_count_spin.valueChanged.connect(self._update_loop_summary)
         cw_lay.addWidget(cnt_lbl)
         cw_lay.addWidget(self.loop_count_spin)
@@ -510,15 +515,19 @@ class MacrocorderWindow(QWidget):
         self.loop_delay_spin.setSingleStep(50)
         self.loop_delay_spin.setValue(250)
         self.loop_delay_spin.setSuffix(" ms")
-        self.loop_delay_spin.setFixedSize(98, 30)
+        self.loop_delay_spin.setFixedSize(92, 26)
         self.loop_delay_spin.valueChanged.connect(self._update_loop_summary)
 
         extra_lay.addWidget(self.count_wrap)
-        extra_lay.addStretch(1)
         extra_lay.addWidget(delay_lbl)
         extra_lay.addWidget(self.loop_delay_spin)
         self.loop_extra_widget.setVisible(False)
-        layout.addWidget(self.loop_extra_widget)
+        loop_hdr.addWidget(self.loop_extra_widget)
+        layout.addLayout(loop_hdr)
+
+        self.loop_segment = IOSSegmentedControl(["Once", "Repeat", "∞ Infinite"], selected_index=0, height=34)
+        self.loop_segment.currentIndexChanged.connect(self._on_loop_mode_changed)
+        layout.addWidget(self.loop_segment)
 
         return card
 
@@ -526,97 +535,71 @@ class MacrocorderWindow(QWidget):
         card = IOSCard()
         self.options_card = card
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(16, 12, 16, 12)
-        layout.setSpacing(6)
-
-        hdr = QLabel("CAPTURE & BEHAVIOR")
-        hdr.setObjectName("SectionHeader")
-        layout.addWidget(hdr)
-
-        self.sw_mouse_move = IOSToggleSwitch(checked=True, accent="green")
-        self.sw_clicks_scroll = IOSToggleSwitch(checked=True, accent="green")
-        self.sw_keyboard = IOSToggleSwitch(checked=True, accent="green")
-        self.sw_dynamic_island = IOSToggleSwitch(checked=True, accent="blurple")
-
-        self.sw_mouse_move.toggled.connect(self._on_option_toggled)
-        self.sw_clicks_scroll.toggled.connect(self._on_option_toggled)
-        self.sw_keyboard.toggled.connect(self._on_option_toggled)
-        self.sw_dynamic_island.toggled.connect(self._on_option_toggled)
-
-        # Compact 2x2 grid (hints live in tooltips) to leave room for the playback-mode section
-        grid = QGridLayout()
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(2)
-        compact_rows = [
-            ("Mouse Moves", "Smooth 60Hz cursor path tracking", self.sw_mouse_move),
-            ("Clicks & Wheel", "Left, right, middle buttons & wheel", self.sw_clicks_scroll),
-            ("Keyboard", "Full key press/release with Win32 VKs", self.sw_keyboard),
-            ("Island HUD", "Collapse to floating mini-pill while active", self.sw_dynamic_island),
-        ]
-        for i, (title, hint, switch) in enumerate(compact_rows):
-            row = IOSSettingRow(title, "", switch)
-            row.setToolTip(hint)
-            grid.addWidget(row, i // 2, i % 2)
-        layout.addLayout(grid)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(12)
 
         # --- Multitasking playback mode ---
-        self.opt_divider = QFrame()
-        self.opt_divider.setFixedHeight(1)
-        layout.addSpacing(2)
-        layout.addWidget(self.opt_divider)
-        layout.addSpacing(2)
-
-        mode_row = QHBoxLayout()
-        mode_row.setSpacing(10)
+        mode_hdr = QHBoxLayout()
         mode_title = QLabel("PLAYBACK MODE")
         mode_title.setObjectName("SectionHeader")
-        self.mode_segment = IOSSegmentedControl(PLAYBACK_MODE_LABELS, selected_index=0, height=30)
+        self.mode_badge_lbl = QLabel(PLAYBACK_MODE_BADGES[0])
+        self.mode_badge_lbl.setFixedHeight(20)
+        mode_hdr.addWidget(mode_title)
+        mode_hdr.addStretch(1)
+        mode_hdr.addWidget(self.mode_badge_lbl)
+        layout.addLayout(mode_hdr)
+
+        self.mode_segment = IOSSegmentedControl(PLAYBACK_MODE_LABELS, selected_index=0, height=34)
         self.mode_segment.currentIndexChanged.connect(self._on_playback_mode_changed)
-        mode_row.addWidget(mode_title)
-        mode_row.addWidget(self.mode_segment, 1)
-        layout.addLayout(mode_row)
+        layout.addWidget(self.mode_segment)
 
-        # Shared row: mode hint (Standard / Snap-Back) or Ghost BG target window picker
-        mode_info = QWidget()
-        mode_info.setFixedHeight(30)
-        mi_lay = QHBoxLayout(mode_info)
-        mi_lay.setContentsMargins(2, 0, 2, 0)
-        mi_lay.setSpacing(8)
+        # Inset well: mode hint (Standard / Snap-Back) or Ghost BG target window picker.
+        # The hint and target labels share one height, so switching modes never resizes the card.
+        self.mode_well = QFrame()
+        self.mode_well.setObjectName("SettingsGroup")
+        self.mode_well.setMinimumHeight(50)
+        well_lay = QHBoxLayout(self.mode_well)
+        well_lay.setContentsMargins(12, 10, 12, 10)
+        well_lay.setSpacing(10)
+        well_col = QVBoxLayout()
+        well_col.setContentsMargins(0, 0, 0, 0)
+        well_col.setSpacing(2)
+        self.target_hdr_lbl = QLabel(PLAYBACK_MODE_HEADERS[0])
+        self.target_hdr_lbl.setObjectName("SectionHeader")
+        self.target_window_lbl = QLabel(NO_TARGET_TEXT)
         self.mode_hint_lbl = QLabel(PLAYBACK_MODE_HINTS[0])
-        self.mode_hint_lbl.setObjectName("RowHint")
-        self.mode_hint_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.target_window_row = QWidget()
-        tw_lay = QHBoxLayout(self.target_window_row)
-        tw_lay.setContentsMargins(0, 0, 0, 0)
-        tw_lay.setSpacing(8)
-        tw_cap = QLabel("Target")
-        tw_cap.setObjectName("RowTitle")
-        self.target_window_lbl = QLabel("No window picked")
-        self.target_window_lbl.setObjectName("MutedText")
-        self.target_window_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.pick_window_btn = IOSPillButton("Pick Window", variant="neutral", height=26, radius=13)
+        well_col.addWidget(self.target_hdr_lbl)
+        for lbl in (self.target_window_lbl, self.mode_hint_lbl):
+            lbl.setObjectName("SubtitleText")
+            lbl.setFixedHeight(17)
+            lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            well_col.addWidget(lbl)
+        self.target_window_lbl.setVisible(False)
+        self.pick_window_btn = IOSPillButton("Pick Window", variant="neutral", height=30, radius=9)
         self.pick_window_btn.clicked.connect(self._start_window_pick)
-        tw_lay.addWidget(tw_cap)
-        tw_lay.addWidget(self.target_window_lbl, 1)
-        tw_lay.addWidget(self.pick_window_btn)
-        self.target_window_row.setVisible(False)
-        mi_lay.addWidget(self.mode_hint_lbl, 1)
-        mi_lay.addWidget(self.target_window_row, 1)
-        layout.addWidget(mode_info)
+        self.pick_window_btn.setVisible(False)
+        well_lay.addLayout(well_col, 1)
+        well_lay.addWidget(self.pick_window_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self.mode_well)
 
-        # Humanizer jitter row: toggle + +ms (delay only) + ±px (symmetric)
-        jitter_row = QHBoxLayout()
-        jitter_row.setContentsMargins(2, 2, 2, 0)
-        jitter_row.setSpacing(8)
-        jitter_title = QLabel("Humanizer Jitter")
-        jitter_title.setObjectName("RowTitle")
+        self.opt_divider = QFrame()
+        self.opt_divider.setFixedHeight(1)
+        layout.addWidget(self.opt_divider)
+
+        # --- Humanizer jitter: toggle + delay (late only) + click offset (symmetric) ---
+        self.sw_jitter = IOSToggleSwitch(checked=False, accent="blurple")
+        self.sw_jitter.toggled.connect(self._on_jitter_toggled)
+        jitter_row = IOSSettingRow("Humanizer Jitter", "Vary delay and click offset per loop", self.sw_jitter)
+        jitter_row.layout().setContentsMargins(0, 0, 0, 0)
+        jitter_row.setMinimumHeight(36)
+        layout.addWidget(jitter_row)
+
         self.jitter_ms_spin = QSpinBox()
         self.jitter_ms_spin.setRange(0, 1000)
         self.jitter_ms_spin.setValue(25)
         self.jitter_ms_spin.setPrefix("+")
         self.jitter_ms_spin.setSuffix(" ms")
-        self.jitter_ms_spin.setFixedSize(80, 28)
+        self.jitter_ms_spin.setFixedSize(86, 26)
         self.jitter_ms_spin.setToolTip(
             "Random extra delay (+0..N ms, never earlier) before each click / key press and "
             "between loops. Releases keep the recorded hold time; delays don't accumulate."
@@ -627,23 +610,39 @@ class MacrocorderWindow(QWidget):
         self.jitter_px_spin.setValue(3)
         self.jitter_px_spin.setPrefix("±")
         self.jitter_px_spin.setSuffix(" px")
-        self.jitter_px_spin.setFixedSize(68, 28)
+        self.jitter_px_spin.setFixedSize(76, 26)
         self.jitter_px_spin.setToolTip("Random click offset per click (down + up share the same offset)")
         self.jitter_px_spin.valueChanged.connect(self._on_jitter_value_changed)
-        self.sw_jitter = IOSToggleSwitch(checked=False, accent="blurple")
-        self.sw_jitter.toggled.connect(self._on_jitter_toggled)
-        jitter_row.addWidget(jitter_title)
-        jitter_row.addStretch(1)
-        jitter_row.addWidget(self.jitter_ms_spin)
-        jitter_row.addWidget(self.jitter_px_spin)
-        jitter_row.addWidget(self.sw_jitter)
-        layout.addLayout(jitter_row)
+
+        self.jitter_ms_box = self._make_jitter_box("Timing Delay", self.jitter_ms_spin)
+        self.jitter_px_box = self._make_jitter_box("Click Radius", self.jitter_px_spin)
+        jitter_boxes = QHBoxLayout()
+        jitter_boxes.setSpacing(10)
+        jitter_boxes.addWidget(self.jitter_ms_box, 1)
+        jitter_boxes.addWidget(self.jitter_px_box, 1)
+        layout.addLayout(jitter_boxes)
+        layout.addStretch(1)
 
         return card
 
+    def _make_jitter_box(self, label: str, spin: QSpinBox) -> QFrame:
+        box = QFrame()
+        box.setObjectName("SettingsGroup")
+        # Ignored width + equal stretch keeps the two boxes at exactly 50/50
+        box.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lay = QHBoxLayout(box)
+        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setSpacing(6)
+        lbl = QLabel(label)
+        lbl.setObjectName("SubtitleText")
+        lay.addWidget(lbl)
+        lay.addStretch(1)
+        lay.addWidget(spin)
+        return box
+
     def _build_footer(self) -> QWidget:
         footer = QWidget()
-        footer.setFixedHeight(26)
+        footer.setFixedHeight(22)
         layout = QHBoxLayout(footer)
         layout.setContentsMargins(6, 0, 6, 0)
         layout.setSpacing(12)
@@ -680,10 +679,24 @@ class MacrocorderWindow(QWidget):
         for seg in (self.theme_segment, self.speed_segment, self.loop_segment, self.right_tabs, self.mode_segment):
             seg.apply_theme(theme)
 
-        for sw in (self.sw_mouse_move, self.sw_clicks_scroll, self.sw_keyboard, self.sw_dynamic_island, self.sw_jitter):
-            sw.apply_theme(theme)
-
+        self.sw_jitter.apply_theme(theme)
+        self.mode_badge_lbl.setStyleSheet(
+            f"background-color: rgba(88, 101, 242, 0.16); color: {'#99A3FF' if theme.is_dark else theme.blurple}; "
+            f"border-radius: 10px; padding: 2px 9px; font-size: 11px; font-weight: 600;"
+        )
+        for well, radius in ((self.mode_well, 12), (self.jitter_ms_box, 11), (self.jitter_px_box, 11)):
+            well.setStyleSheet(
+                f"QFrame#SettingsGroup {{ background-color: {theme.well_bg}; "
+                f"border: 1px solid {theme.border_subtle}; border-radius: {radius}px; }}"
+                f"QSpinBox {{ background-color: {theme.card_bg}; border-radius: 8px; padding: 2px 6px; }}"
+                f"QSpinBox:disabled {{ color: {theme.text_muted}; }}"
+            )
         self.pick_window_btn.apply_theme(theme)
+        # The button sits on a well, so lift it off the identical neutral background
+        self.pick_window_btn.setStyleSheet(
+            self.pick_window_btn.styleSheet()
+            + f"QPushButton {{ background-color: {theme.card_bg}; border: 1px solid {theme.border}; font-size: 12px; }}"
+        )
         self.opt_divider.setStyleSheet(f"background-color: {theme.border_subtle};")
         if self._window_picker is not None:
             self._window_picker.apply_theme(theme)
@@ -745,6 +758,7 @@ class MacrocorderWindow(QWidget):
         self.loop_delay_spin.blockSignals(True)
         self.loop_delay_spin.setValue(s.loop_delay_ms)
         self.loop_delay_spin.blockSignals(False)
+        self.loop_summary_lbl.setVisible(self._loop_mode == LoopMode.ONCE)
         self.loop_extra_widget.setVisible(self._loop_mode != LoopMode.ONCE)
         self.count_wrap.setVisible(self._loop_mode == LoopMode.COUNT)
         self._update_loop_summary()
@@ -870,9 +884,16 @@ class MacrocorderWindow(QWidget):
         is_ghost = self._playback_mode == PlaybackMode.BACKGROUND
         self.mode_hint_lbl.setText(PLAYBACK_MODE_HINTS[idx])
         self.mode_hint_lbl.setToolTip(PLAYBACK_MODE_TOOLTIPS[idx])
-        self.mode_hint_lbl.setVisible(not is_ghost)
-        self.target_window_row.setVisible(is_ghost)
-        self.target_window_row.setToolTip(PLAYBACK_MODE_TOOLTIPS[idx])
+        # Hide before showing so both lines are never laid out together
+        hidden, shown = (
+            (self.mode_hint_lbl, self.target_window_lbl) if is_ghost else (self.target_window_lbl, self.mode_hint_lbl)
+        )
+        hidden.setVisible(False)
+        shown.setVisible(True)
+        self.pick_window_btn.setVisible(is_ghost)
+        self.mode_badge_lbl.setText(PLAYBACK_MODE_BADGES[idx])
+        self.target_hdr_lbl.setText(PLAYBACK_MODE_HEADERS[idx])
+        self.mode_well.setToolTip(PLAYBACK_MODE_TOOLTIPS[idx])
         self.mode_segment.setToolTip(PLAYBACK_MODE_TOOLTIPS[idx])
         self._update_target_window_label()
 
@@ -882,7 +903,7 @@ class MacrocorderWindow(QWidget):
             self.target_window_lbl.setText(_truncate(title))
             self.target_window_lbl.setToolTip(f"{title}\nHWND 0x{self._target_hwnd:X}")
         else:
-            self.target_window_lbl.setText("No window picked")
+            self.target_window_lbl.setText(NO_TARGET_TEXT)
             self.target_window_lbl.setToolTip("")
 
     def _own_window_handles(self) -> set[int]:
@@ -1129,6 +1150,7 @@ class MacrocorderWindow(QWidget):
     def _on_loop_mode_changed(self, idx: int) -> None:
         modes = [LoopMode.ONCE, LoopMode.COUNT, LoopMode.INFINITE]
         self._loop_mode = modes[idx]
+        self.loop_summary_lbl.setVisible(self._loop_mode == LoopMode.ONCE)
         self.loop_extra_widget.setVisible(self._loop_mode != LoopMode.ONCE)
         self.count_wrap.setVisible(self._loop_mode == LoopMode.COUNT)
         self._update_loop_summary()

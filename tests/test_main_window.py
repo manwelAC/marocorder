@@ -1,0 +1,106 @@
+"""Layout and wiring tests for the main window (offscreen Qt, no global hotkeys)."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from macrocorder.core.settings import SettingsStore  # noqa: E402
+from macrocorder.ui import main_window as mw  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def app() -> QApplication:
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture
+def window(app: QApplication, tmp_path: Path):
+    win = mw.MacrocorderWindow(tmp_path / "macros", enable_global_hotkeys=False, settings_path=tmp_path / "settings.json")
+    win.show()
+    app.processEvents()
+    yield win
+    win.close()
+    win.deleteLater()
+    app.processEvents()
+
+
+SWITCH_SETTINGS = {
+    "sw_mouse_move": "record_mouse_move",
+    "sw_clicks_scroll": "record_clicks_scroll",
+    "sw_keyboard": "record_keyboard",
+    "sw_dynamic_island": "dynamic_island_hud",
+}
+
+
+@pytest.mark.parametrize("switch_name, setting", SWITCH_SETTINGS.items())
+def test_capture_switches_live_in_settings_panel_and_persist(window, tmp_path: Path, switch_name: str, setting: str) -> None:
+    switch = getattr(window, switch_name)
+    assert switch is getattr(window.settings_panel, switch_name)
+    assert window.settings_panel.capture_group.isAncestorOf(switch)
+
+    switch.setChecked(False, animate=False)
+    saved = SettingsStore(tmp_path / "settings.json").load()
+    assert {name: getattr(saved, name) for name in SWITCH_SETTINGS.values()} == {
+        name: name != setting for name in SWITCH_SETTINGS.values()
+    }
+
+    window._reset_all_settings()
+    assert switch.isChecked()
+
+
+def test_mode_card_updates_without_height_jump(app: QApplication, window) -> None:
+    heights = set()
+    for idx in (0, 1, 2, 0):
+        window.mode_segment.setCurrentIndex(idx, animate=False)
+        app.processEvents()
+        is_ghost = mw.PLAYBACK_MODES[idx] == mw.PlaybackMode.BACKGROUND
+        assert window.mode_badge_lbl.text() == mw.PLAYBACK_MODE_BADGES[idx]
+        assert window.target_hdr_lbl.text() == mw.PLAYBACK_MODE_HEADERS[idx]
+        assert window.pick_window_btn.isVisible() == is_ghost
+        assert window.target_window_lbl.isVisible() == is_ghost
+        assert window.mode_hint_lbl.isVisible() != is_ghost
+        if is_ghost:
+            assert window.target_window_lbl.text() == mw.NO_TARGET_TEXT
+        else:
+            assert window.mode_hint_lbl.text() == mw.PLAYBACK_MODE_HINTS[idx]
+        heights.add((window.options_card.height(), window.options_card.minimumSizeHint().height(), window.mode_well.height()))
+    assert len(heights) == 1
+
+
+@pytest.mark.parametrize("size", [(900, 750), (870, 730)])
+def test_columns_flush_and_content_fits(app: QApplication, window, size: tuple[int, int]) -> None:
+    # pytest temp paths are much longer than the real profile path and would wrap to extra lines
+    window.settings_panel.path_label.setText(r"C:\Users\username\AppData\Roaming\Macrocorder\settings.json")
+    window.resize(*size)
+    for loop_idx in range(3):
+        window.loop_segment.setCurrentIndex(loop_idx, animate=False)
+        for mode_idx in range(3):
+            window.mode_segment.setCurrentIndex(mode_idx, animate=False)
+            app.processEvents()
+            # The layout must not force a bigger window (1px tolerance: fractional display scaling)
+            assert window.width() == pytest.approx(size[0], abs=1)
+            assert window.height() == pytest.approx(size[1], abs=1)
+            assert window.layout().minimumSize().height() <= 730
+            for card in (window.transport_card, window.speed_loop_card, window.options_card):
+                assert card.height() >= card.minimumSizeHint().height()
+            assert window.right_stack.height() >= window.settings_panel.minimumSizeHint().height()
+            left = window.options_card.mapTo(window, window.options_card.rect().bottomLeft()).y()
+            right = window.right_stack.mapTo(window, window.right_stack.rect().bottomLeft()).y()
+            assert left == right
+    assert window.jitter_ms_box.height() == window.jitter_px_box.height()
+    assert abs(window.jitter_ms_box.width() - window.jitter_px_box.width()) <= 1
+
+
+def test_jitter_values_persist(window, tmp_path: Path) -> None:
+    window.sw_jitter.setChecked(True, animate=False)
+    window.jitter_ms_spin.setValue(1000)
+    window.jitter_px_spin.setValue(50)
+    saved = SettingsStore(tmp_path / "settings.json").load()
+    assert (saved.jitter_enabled, saved.jitter_time_ms, saved.jitter_pos_px) == (True, 1000, 50)
