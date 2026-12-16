@@ -67,18 +67,26 @@ def app_data_root() -> Path:
 _SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._+,@#()\[\]'-]*")
 
 
+# File names that never get into the sandbox, whatever the app. Games often keep the account in save.dat
+DEFAULT_EXCLUDED = ("save.dat", "*.lock", "*.log", "log.txt")
+
+
 @dataclass(frozen=True, slots=True)
 class AppProfile:
     """What is special about an app to preload."""
 
-    excluded: tuple[str, ...] = ("*.lock", "*.log", "log.txt")  # file names that never get into the sandbox
+    extra_excluded: tuple[str, ...] = ()  # on top of DEFAULT_EXCLUDED, which always applies
     install_path: str | None = None  # below %LOCALAPPDATA%; offered when no window is picked
+
+    @property
+    def excluded(self) -> tuple[str, ...]:
+        return DEFAULT_EXCLUDED + self.extra_excluded
 
 
 DEFAULT_APP_PROFILE = AppProfile()
 APP_PROFILES = {  # by exe name in lower case
     "growtopia.exe": AppProfile(
-        excluded=("save.dat", "log.txt", "GT_CrashReport.txt", "*.lock"),  # save.dat holds the account
+        extra_excluded=("GT_CrashReport.txt",),
         install_path=r"Growtopia\Growtopia.exe",
     ),
 }

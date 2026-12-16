@@ -399,7 +399,7 @@ def test_preload_maps_app_and_stages_boot_script(
         r'start "" "C:\Macrocorder\App\Macrocorder.exe" --follower-sync --sync-dir "C:\Macrocorder\Sync" '
         r'--macros-dir "%LOCALAPPDATA%\Macrocorder\Macros" --auto-target-exe "Growtopia.exe"'
     )
-    copy = r'robocopy.exe" "C:\Macrocorder\TargetApp" "%APP_DIR%" /E /XF save.dat log.txt GT_CrashReport.txt *.lock /A-:R'
+    copy = r'robocopy.exe" "C:\Macrocorder\TargetApp" "%APP_DIR%" /E /XF save.dat *.lock *.log log.txt GT_CrashReport.txt /A-:R'
     start = r'start "" /D "%APP_DIR%" "%APP_DIR%\Growtopia.exe"'
     order = [copy, "if %RC% GEQ 8 goto copy_failed", 'echo start ""', follower, "\r\n" + start, "\r\n:copy_failed"]
     positions = [text.index(part) for part in order]
@@ -532,7 +532,9 @@ def test_mirror_link_that_cannot_be_removed_gets_its_own_message(game: Path, tmp
 
 
 def test_app_profiles(game: Path, tmp_path: Path) -> None:
-    growtopia = ("save.dat", "log.txt", "GT_CrashReport.txt", "*.lock")
+    growtopia = ("save.dat", "*.lock", "*.log", "log.txt", "GT_CrashReport.txt")
+    for profile in (vw.DEFAULT_APP_PROFILE, *vw.APP_PROFILES.values(), vw.AppProfile(extra_excluded=("x",))):
+        assert {"save.dat", "*.lock", "log.txt"} <= set(vw.DEFAULT_EXCLUDED) <= set(profile.excluded)
     assert vw.app_profile(Path("C:/x/GROWTOPIA.exe")).excluded == growtopia
     renamed = game.with_name("Second.exe")  # started by another name: the account is still protected
     renamed.write_bytes(b"")
@@ -544,8 +546,8 @@ def test_app_profiles(game: Path, tmp_path: Path) -> None:
         (other.parent / name).write_text(name)
     assert vw.app_profile(other) is vw.DEFAULT_APP_PROFILE
     target = vw.stage_preload_app(other, tmp_path / "out").parent
-    assert sorted(p.name for p in target.iterdir()) == ["GT_CrashReport.txt", "Other.exe", "catalog.txt", "save.dat"]
-    assert " /XF *.lock *.log log.txt /A-:R " in vw.build_sandbox_boot_script(other)
+    assert sorted(p.name for p in target.iterdir()) == ["GT_CrashReport.txt", "Other.exe", "catalog.txt"]
+    assert " /XF save.dat *.lock *.log log.txt /A-:R " in vw.build_sandbox_boot_script(other)
 
 
 def test_mirror_failures_are_explained_and_launch_nothing(
@@ -924,7 +926,7 @@ def test_virtual_win_button_and_dialog_prefill(app, make_window, exe: Path, loca
     dlg = win._virtual_dialog
     assert dlg.isVisible() and dlg.exe_input.text() == ""
     assert dlg.findChildren(vd.IOSCard) == [dlg.sandbox_card, dlg.follow_card]
-    assert "only sees a copy of its folder" in vd.SANDBOX_HINT and "Growtopia's save.dat is left out" in vd.SANDBOX_HINT
+    assert "only sees a copy of its folder" in vd.SANDBOX_HINT and "without save.dat" in vd.SANDBOX_HINT
 
     default = local / "Growtopia" / "Growtopia.exe"
     default.parent.mkdir(parents=True)

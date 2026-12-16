@@ -21,9 +21,9 @@ from macrocorder.ui.window_drag import ScreenChangeSizeGuard, start_system_move
 
 SANDBOX_HINT = (
     "Boots an isolated Windows VM with Macrocorder in follower mode. The app chosen below is copied into the "
-    "VM's %LOCALAPPDATA% and started there. The VM only sees a copy of its folder without log and lock "
-    "files. Growtopia's save.dat is left out too, so that account stays untouched. Other apps may keep a login in "
-    "their folder, which is then copied."
+    "VM's %LOCALAPPDATA% and started there. The VM only sees a copy of its folder without save.dat, "
+    "log and lock files, so your Growtopia account here stays untouched. Other apps may keep a login in other "
+    "files of their folder, which are copied."
 )
 SANDBOX_READY_TEXT = "WindowsSandbox.exe is ready."
 SANDBOX_MISSING_TEXT = (
